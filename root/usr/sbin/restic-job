@@ -15,7 +15,39 @@
 # `trap ... ERR`, no `set -o pipefail`, and no `install` applet.
 set -eu
 
+# OpenWrt's /lib/functions.sh is not `set -u` clean, and patching around that one variable
+# at a time is a losing game. Three attempts, each of which looked like the fix:
+#
+#   `set +u` around the source only  ->  died later at config_load ($IPKG_INSTROOT)
+#   export IPKG_INSTROOT=""          ->  died at config_load ($CONFIG_LIST_STATE)
+#   ...and there is no reason to believe that is the last one.
+#
+# So the boundary is wrapped rather than the symptoms patched. `set -u` stays on for THIS
+# script, which is where it earns its keep, and is lifted only across calls into code we do
+# not own. These are functions rather than inline `set +u` pairs so the lifting cannot be
+# forgotten at a new call site.
+#
+# POSIX sh has no function-local scope, so config_get assigning into the caller's variable
+# still works through a wrapper. The one real cost: config_foreach and config_list_foreach
+# invoke OUR callbacks, which therefore run with -u lifted.
+#
+# THE PREFIX IS NOT DECORATION. These were first named uci_load, uci_get and so on, which
+# SEGFAULTED the shell: config_load calls uci_load internally, our definition came after the
+# source and therefore won, and config_load -> uci_load -> config_load recursed until the
+# stack blew. Exit 139, no error message, nothing in the log. When you define helpers beside
+# a library you have sourced, you are writing into its namespace -- `rj_` is checked clear of
+# every name functions.sh defines.
+# The source itself is the first place it bites (functions.sh:546), so it gets the same
+# treatment as every later call.
+set +u
 . /lib/functions.sh
+set -u
+
+rj_load()         { set +u; config_load         "$@"; set -u; }
+rj_get()          { set +u; config_get          "$@"; set -u; }
+rj_get_bool()     { set +u; config_get_bool     "$@"; set -u; }
+rj_foreach()      { set +u; config_foreach      "$@"; set -u; }
+rj_list_foreach() { set +u; config_list_foreach "$@"; set -u; }
 
 STATE_DIR=/var/run/restic
 LOG_DIR=/var/log/restic
@@ -55,6 +87,7 @@ log() {
 finish() {
 	_status=$1 _msg=$2
 	_now=$(date +%s)
+	REPORTED=1
 	write_state "$NAME" "$ACTION" "$_status" "$_msg" "$STARTED" "$_now"
 	log "$ACTION $_status: $_msg"
 	if [ -n "${NOTIFY:-}" ]; then
@@ -67,16 +100,17 @@ finish() {
 	exit 0
 }
 
-# ---- load global configuration -----------------------------------------------------------
-
-config_load "$CONF"
-
-config_get ENABLED   globals enabled   0
-config_get REPO      globals repository ''
-config_get PWFILE    globals password_file '/etc/restic/password'
-config_get ENVFILE   globals env_file    '/etc/restic/env'
-config_get CACHE     globals cache_dir   ''
-config_get NOTIFY    globals notify_command ''
+# ---- identify the job BEFORE anything that can fail ---------------------------------------
+#
+# Argument parsing first, config second. The first version loaded the configuration up here,
+# and when config_load aborted -- see the IPKG_INSTROOT note above -- there was no NAME, no
+# LOGFILE and no armed trap, so the failure was completely silent. Run from cron with output
+# discarded, which is how this is scheduled, the backup would simply have stopped happening
+# and the only symptom would have been a watchdog expiring 26 hours later with nothing
+# attached to say why.
+#
+# Everything needed to REPORT a failure is established first; only then is anything that can
+# fail attempted. That ordering is the fix, not the IPKG_INSTROOT line on its own.
 
 ACTION=${1:-}
 NAME=${2:-}
@@ -95,6 +129,46 @@ if [ -f "$LOGFILE" ] && [ "$(wc -c < "$LOGFILE")" -gt 262144 ]; then
 fi
 
 write_state "$NAME" "$ACTION" running "started" "$STARTED" 0
+
+# From here on, ANY exit that is not finish()'s is reported rather than silent.
+#
+# This exists because of a real failure: sourcing /lib/functions.sh under `set -u` aborted
+# this script at line 3, before any state file was written and before notify_command could
+# be called. Run from cron with output discarded -- which is how it is scheduled -- that is
+# a backup that stops happening and tells NOBODY. The watchdog would have expired 26 hours
+# later with no explanation attached to it.
+#
+# finish() clears the trap before it exits, so a normal ok/fail path does not double-report.
+# Resolve the notify command BEFORE arming the trap, with a plain `uci get` rather than
+# through functions.sh -- which is the very thing most likely to have failed if we are about
+# to abort here. Without this the trap can write a state file and a syslog line but cannot
+# PUSH, so an abort in this window reaches nothing and the watchdog simply expires 26 hours
+# later with no explanation. That window is exactly where the IPKG_INSTROOT failure lived.
+# The later rj_get overwrites this with the same value.
+NOTIFY=$(uci -q get "${CONF}.globals.notify_command" 2>/dev/null || echo '')
+
+REPORTED=0
+on_exit() {
+	_rc=$?
+	[ "$REPORTED" = 1 ] && return 0
+	[ "$_rc" = 0 ] && return 0
+	write_state "$NAME" "$ACTION" fail "aborted with exit $_rc before completing -- see $LOGFILE" "$STARTED" "$(date +%s)"
+	logger -t restic-job -p daemon.err "$NAME/$ACTION aborted with exit $_rc"
+	if [ -n "${NOTIFY:-}" ]; then
+		"$NOTIFY" "$ACTION" fail "job aborted with exit $_rc before completing" >/dev/null 2>&1 || true
+	fi
+}
+trap on_exit EXIT
+
+# ---- load configuration, now that a failure here can be reported --------------------------
+rj_load "$CONF"
+
+rj_get ENABLED   globals enabled   0
+rj_get REPO      globals repository ''
+rj_get PWFILE    globals password_file '/etc/restic/password'
+rj_get ENVFILE   globals env_file    '/etc/restic/env'
+rj_get CACHE     globals cache_dir   ''
+rj_get NOTIFY    globals notify_command ''
 
 [ "$ENABLED" = 1 ] || finish fail "restic is disabled in /etc/config/restic (globals.enabled=0)"
 [ -n "$REPO" ]     || finish fail "no repository configured"
@@ -164,21 +238,41 @@ append_path()    { PATHS="$PATHS $1"; }
 append_exclude() { EXCLUDES="$EXCLUDES --exclude=$1"; }
 
 do_backup() {
-	config_get jen     "$NAME" enabled 1
-	config_get tag     "$NAME" tag "$NAME"
-	config_get excache "$NAME" exclude_caches 1
-	config_get kd      "$NAME" keep_daily ''
-	config_get kw      "$NAME" keep_weekly ''
-	config_get km      "$NAME" keep_monthly ''
-	config_get ky      "$NAME" keep_yearly ''
-	config_get kl      "$NAME" keep_last ''
-	config_list_foreach "$NAME" path    append_path
-	config_list_foreach "$NAME" exclude append_exclude
+	rj_get jen     "$NAME" enabled 1
+	rj_get tag     "$NAME" tag "$NAME"
+	rj_get excache "$NAME" exclude_caches 1
+	rj_get kd      "$NAME" keep_daily ''
+	rj_get kw      "$NAME" keep_weekly ''
+	rj_get km      "$NAME" keep_monthly ''
+	rj_get ky      "$NAME" keep_yearly ''
+	rj_get kl      "$NAME" keep_last ''
+	rj_get precmd  "$NAME" pre_command ''
+	rj_list_foreach "$NAME" path    append_path
+	rj_list_foreach "$NAME" exclude append_exclude
 
 	[ "$jen" = 1 ]   || finish fail "job '$NAME' is disabled"
 	[ -n "$PATHS" ]  || finish fail "job '$NAME' has no paths configured -- nothing to back up"
 
 	ensure_repo
+
+	# pre_command runs before the backup and its FAILURE ABORTS THE JOB. That is deliberate
+	# and is the opposite of notify_command's contract.
+	#
+	# The reason is what this hook is for: staging data that cannot be copied safely while
+	# live. A SQLite database copied mid-write can capture a torn page and restore as a
+	# corrupt database, so the correct pattern is `sqlite3 db ".backup" /stage/db.sqlite`
+	# into a directory that is itself one of the job's paths. If that dump fails and the
+	# backup runs anyway, the result is a snapshot that LOOKS complete, reports success, and
+	# is missing or stale in exactly the data the hook existed to protect -- discovered at
+	# restore time, which is the worst possible moment.
+	#
+	# So: a failing notify_command must not fail the job, because the job did succeed. A
+	# failing pre_command must fail the job, because the job would not.
+	if [ -n "$precmd" ]; then
+		log "pre_command: $precmd"
+		sh -c "$precmd" >> "$LOGFILE" 2>&1 || \
+			finish fail "pre_command failed -- backup NOT attempted, see $LOGFILE"
+	fi
 
 	set -- backup --tag "$tag"
 	[ "$excache" = 1 ] && set -- "$@" --exclude-caches
@@ -213,8 +307,8 @@ do_backup() {
 }
 
 do_check() {
-	config_get cen    integrity enabled 1
-	config_get subset integrity read_data_subset ''
+	rj_get cen    integrity enabled 1
+	rj_get subset integrity read_data_subset ''
 	[ "$cen" = 1 ] || finish fail "integrity check is disabled"
 
 	ensure_repo

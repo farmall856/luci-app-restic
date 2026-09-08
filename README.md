@@ -193,6 +193,15 @@ are different answers and get different screens. Reporting an unreachable backen
 empty list would be a lie in the reassuring direction, which is the worst kind a backup tool
 can tell.
 
+**A failing `notify_command` must not fail the job; a failing `pre_command` must.** They look
+like symmetric hooks and their contracts are deliberately opposite. Notify runs after the
+work is done, so a backup that succeeded must not be recorded as failed because the thing
+watching it was unreachable. `pre_command` stages data that cannot be copied safely while
+live — the canonical case is `sqlite3 db ".backup"`, since a mid-write copy can capture a
+torn page and restore as a corrupt database. If that fails and the backup runs anyway, the
+snapshot looks complete, reports success, and is missing exactly the data the hook existed to
+protect. You find out at restore time.
+
 **`restic forget` with an empty policy deletes everything.** So an unset retention field
 means "do not apply this class", and when no class is set at all the runner skips `forget`
 entirely rather than passing an empty policy through.

@@ -89,6 +89,11 @@ return view.extend({
 		o.default = '1';
 		o.modalonly = true;
 
+		o = s.option(form.Value, 'pre_command', _('Pre-backup command'),
+			_('Optional. Runs before <code>restic backup</code>, and <strong>its failure aborts the job</strong> — the opposite of the notify command, deliberately. Use it to stage data that cannot be copied safely while live, and point one of the paths above at wherever it writes. The canonical case is a live SQLite database: <code>sqlite3 db ".backup /srv/stage/db.sqlite"</code>, because a mid-write copy can capture a torn page and restore as a corrupt database. A backup that ran without that dump would look complete and be wrong.'));
+		o.placeholder = '/usr/local/bin/stage-my-data';
+		o.modalonly = true;
+
 		o = s.option(form.Value, 'tag', _('Tag'),
 			_('Applied to every snapshot this job creates, so snapshots from different jobs stay distinguishable in the list.'));
 		o.modalonly = true;

@@ -16,7 +16,7 @@ LUCI_DEPENDS:=+luci-base +restic +jsonfilter
 LUCI_PKGARCH:=all
 
 PKG_NAME:=luci-app-restic
-PKG_VERSION:=1.1.0
+PKG_VERSION:=1.3.0
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 PKG_MAINTAINER:=Layton Freeman <layton@f22.me>
