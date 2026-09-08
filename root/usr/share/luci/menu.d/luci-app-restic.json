@@ -1,0 +1,29 @@
+{
+	"admin/services/restic": {
+		"title": "Restic Backup",
+		"order": 60,
+		"action": { "type": "firstchild" },
+		"depends": { "acl": [ "luci-app-restic" ], "uci": { "restic": true } }
+	},
+
+	"admin/services/restic/overview": {
+		"title": "Overview",
+		"order": 10,
+		"action": { "type": "view", "path": "restic/overview" },
+		"depends": { "acl": [ "luci-app-restic" ] }
+	},
+
+	"admin/services/restic/snapshots": {
+		"title": "Snapshots",
+		"order": 20,
+		"action": { "type": "view", "path": "restic/snapshots" },
+		"depends": { "acl": [ "luci-app-restic" ] }
+	},
+
+	"admin/services/restic/settings": {
+		"title": "Settings",
+		"order": 30,
+		"action": { "type": "view", "path": "restic/settings" },
+		"depends": { "acl": [ "luci-app-restic-control" ] }
+	}
+}

@@ -1,0 +1,17 @@
+#!/bin/sh
+# Runs once at install time, then deletes itself (the `exit 0` contract for uci-defaults).
+#
+# rpcd caches the ACL directory at startup, so a freshly installed app is invisible to the
+# web UI until rpcd is reloaded. Without this the package appears broken on first install:
+# the menu entry is there and every call returns "access denied".
+[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd reload >/dev/null 2>&1
+
+# Same for uhttpd's LuCI menu cache.
+rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null
+
+# Install the cron lines if the config already carries schedules. Doing it here as well as
+# in the init script means a user who never touches the service still gets the schedule the
+# package shipped with, rather than a config file describing a backup that never runs.
+[ -x /etc/init.d/restic-backup ] && /etc/init.d/restic-backup sync_cron >/dev/null 2>&1
+
+exit 0

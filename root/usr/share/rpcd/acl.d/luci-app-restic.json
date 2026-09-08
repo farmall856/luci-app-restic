@@ -1,0 +1,28 @@
+{
+	"luci-app-restic": {
+		"description": "Observe restic backups: status, snapshot list and job logs. Grants no ability to start, prune or unlock anything.",
+		"read": {
+			"ubus": {
+				"luci.restic": [ "status", "snapshots", "log" ]
+			},
+			"uci": [ "restic" ]
+		},
+		"write": {}
+	},
+
+	"luci-app-restic-control": {
+		"description": "Start backups and integrity checks, remove stale locks, and change restic configuration. Separate from the read grant so an operator can watch backups without being able to run or prune one -- `forget --prune` DELETES snapshots, and unlock overrides a lock that may be protecting a run in progress.",
+		"read": {
+			"ubus": {
+				"luci.restic": [ "status", "snapshots", "log" ]
+			},
+			"uci": [ "restic" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.restic": [ "run", "check", "unlock" ]
+			},
+			"uci": [ "restic" ]
+		}
+	}
+}

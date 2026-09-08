@@ -1,0 +1,107 @@
+#!/bin/sh /etc/rc.common
+# Installs and removes the crontab entries described by /etc/config/restic.
+#
+# There is no daemon here. restic is a command that runs and exits; a resident process would
+# only be a second scheduler competing with the one OpenWrt already has. So this init script
+# exists to own cron lines, and `enabled` means "the schedule is installed", not "a process
+# is running".
+#
+# The crontab is rewritten between two marker comments and nothing outside them is touched.
+# That matters more on a router than it looks: /etc/crontabs/root is a single shared file
+# that other packages and the administrator all write to by hand, and a tool that rewrites
+# the whole file silently deletes their work.
+
+START=95
+STOP=10
+USE_PROCD=0
+
+EXTRA_COMMANDS="sync_cron status"
+# A heredoc cannot be assigned to a variable in POSIX sh -- `VAR=<<EOF` parses as a
+# redirection on the null command and silently leaves VAR empty, so rc.common prints no
+# help at all for the extra commands. It has to be a plain string.
+EXTRA_HELP="	sync_cron	Rewrite the crontab block from /etc/config/restic
+	status		Show the installed schedule"
+
+CRONTAB=/etc/crontabs/root
+BEGIN='# >>> luci-app-restic (managed block, do not edit by hand) >>>'
+END='# <<< luci-app-restic <<<'
+
+. /lib/functions.sh
+
+strip_block() {
+	[ -f "$CRONTAB" ] || return 0
+	# sed with two addresses removes the block inclusive. If the file has no block this is
+	# a no-op, so it is safe to call unconditionally before writing a new one.
+	sed -i "\|^${BEGIN}\$|,\|^${END}\$|d" "$CRONTAB" 2>/dev/null || true
+}
+
+emit_job() {
+	local section="$1" enabled schedule
+	config_get_bool enabled "$section" enabled 1
+	config_get schedule "$section" schedule ''
+	[ "$enabled" = 1 ] || return 0
+	[ -n "$schedule" ] || return 0
+	echo "$schedule /usr/sbin/restic-job backup $section >/dev/null 2>&1"
+}
+
+sync_cron() {
+	config_load restic
+
+	local enabled
+	config_get_bool enabled globals enabled 0
+
+	strip_block
+
+	if [ "$enabled" != 1 ]; then
+		# Deliberately still reload cron: disabling the service must actually stop the
+		# schedule, not merely stop describing it.
+		/etc/init.d/cron reload >/dev/null 2>&1 || true
+		echo "restic is disabled; crontab block removed"
+		return 0
+	fi
+
+	touch "$CRONTAB"
+	{
+		echo "$BEGIN"
+		config_foreach emit_job job
+		local cen cschedule
+		config_get_bool cen integrity enabled 1
+		config_get cschedule integrity schedule ''
+		if [ "$cen" = 1 ] && [ -n "$cschedule" ]; then
+			echo "$cschedule /usr/sbin/restic-job check >/dev/null 2>&1"
+		fi
+		echo "$END"
+	} >> "$CRONTAB"
+
+	# BusyBox crond re-reads /etc/crontabs only on SIGHUP or restart. Editing the file
+	# without this leaves the OLD schedule running until the next reboot -- and the config
+	# page would show the new one, which is the worst combination.
+	/etc/init.d/cron reload >/dev/null 2>&1 || /etc/init.d/cron restart >/dev/null 2>&1 || true
+	echo "crontab block updated"
+}
+
+start() {
+	sync_cron
+}
+
+stop() {
+	strip_block
+	/etc/init.d/cron reload >/dev/null 2>&1 || true
+	echo "crontab block removed"
+}
+
+reload() {
+	sync_cron
+}
+
+restart() {
+	sync_cron
+}
+
+status() {
+	if [ -f "$CRONTAB" ] && grep -qF "$BEGIN" "$CRONTAB"; then
+		sed -n "\|^${BEGIN}\$|,\|^${END}\$|p" "$CRONTAB"
+	else
+		echo "no restic schedule installed"
+	fi
+}

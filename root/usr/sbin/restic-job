@@ -1,0 +1,234 @@
+#!/bin/sh
+# restic-job -- run one restic job described by UCI, and record what happened.
+#
+#   restic-job backup <section>    run the named `config job` section
+#   restic-job check               run the `config check` section
+#   restic-job init                create the repository if it does not exist
+#   restic-job unlock              remove a stale lock left by a killed run
+#
+# Part of luci-app-restic. The LuCI pages never invoke restic directly: they call this,
+# and read the JSON state it leaves behind. Keeping one implementation means a job started
+# from the web UI and a job started by cron are the same job, with the same state file --
+# rather than the UI reporting on a code path only the UI takes.
+#
+# POSIX sh only. This targets BusyBox ash on OpenWrt: no arrays, no `local -n`, no
+# `trap ... ERR`, no `set -o pipefail`, and no `install` applet.
+set -eu
+
+. /lib/functions.sh
+
+STATE_DIR=/var/run/restic
+LOG_DIR=/var/log/restic
+CONF=restic
+
+mkdir -p "$STATE_DIR" "$LOG_DIR"
+
+# ---- helpers ---------------------------------------------------------------------------
+
+json_escape() {
+	printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/\\t/g' \
+	                       -e 's/\r//g' -e 's/[[:cntrl:]]//g' | tr -d '\n'
+}
+
+# write_state <name> <action> <status> <message> [started] [finished]
+#
+# Written to a temp file and renamed, because the LuCI page polls this path every few
+# seconds. A half-written file read mid-write is invalid JSON, and the page would render an
+# error for a job that is running perfectly.
+write_state() {
+	_n=$1 _a=$2 _s=$3 _m=$4 _st=${5:-0} _fi=${6:-0}
+	cat > "$STATE_DIR/$_n.json.tmp" <<EOF
+{"job":"$(json_escape "$_n")","action":"$(json_escape "$_a")","status":"$(json_escape "$_s")","message":"$(json_escape "$_m")","started":$_st,"finished":$_fi}
+EOF
+	mv "$STATE_DIR/$_n.json.tmp" "$STATE_DIR/$_n.json"
+}
+
+log() {
+	echo "$(date -Is) $*" >> "$LOGFILE"
+	logger -t restic-job -p daemon.info "$*"
+}
+
+# Called on every terminal path, success or failure. BusyBox ash has no ERR trap, so each
+# fallible step below is checked explicitly and routed here; `set -e` alone would abort
+# without ever writing a state file, and a job that dies silently is indistinguishable from
+# one that was never scheduled.
+finish() {
+	_status=$1 _msg=$2
+	_now=$(date +%s)
+	write_state "$NAME" "$ACTION" "$_status" "$_msg" "$STARTED" "$_now"
+	log "$ACTION $_status: $_msg"
+	if [ -n "${NOTIFY:-}" ]; then
+		# The hook must never fail the job it reports on. A backup that succeeded must not
+		# be recorded as failed because the thing watching it was unreachable.
+		"$NOTIFY" "$ACTION" "$_status" "$_msg" >/dev/null 2>&1 || \
+			log "notify_command '$NOTIFY' failed (the job result above still stands)"
+	fi
+	[ "$_status" = ok ] || exit 1
+	exit 0
+}
+
+# ---- load global configuration -----------------------------------------------------------
+
+config_load "$CONF"
+
+config_get ENABLED   globals enabled   0
+config_get REPO      globals repository ''
+config_get PWFILE    globals password_file '/etc/restic/password'
+config_get ENVFILE   globals env_file    '/etc/restic/env'
+config_get CACHE     globals cache_dir   ''
+config_get NOTIFY    globals notify_command ''
+
+ACTION=${1:-}
+NAME=${2:-}
+[ -n "$ACTION" ] || { echo "usage: restic-job <backup|check|init|unlock> [section]" >&2; exit 2; }
+[ "$ACTION" = backup ] || NAME=${NAME:-$ACTION}
+[ -n "$NAME" ] || { echo "usage: restic-job backup <section>" >&2; exit 2; }
+
+LOGFILE="$LOG_DIR/$NAME.log"
+STARTED=$(date +%s)
+
+# Truncate a log that has grown past 256 KB before appending. Routers have small writable
+# filesystems, and an append-only log on a daily job is a slow-motion disk-full.
+if [ -f "$LOGFILE" ] && [ "$(wc -c < "$LOGFILE")" -gt 262144 ]; then
+	tail -c 65536 "$LOGFILE" > "$LOGFILE.trim" && mv "$LOGFILE.trim" "$LOGFILE"
+	echo "$(date -Is) --- log truncated ---" >> "$LOGFILE"
+fi
+
+write_state "$NAME" "$ACTION" running "started" "$STARTED" 0
+
+[ "$ENABLED" = 1 ] || finish fail "restic is disabled in /etc/config/restic (globals.enabled=0)"
+[ -n "$REPO" ]     || finish fail "no repository configured"
+[ -r "$PWFILE" ]   || finish fail "password file $PWFILE is missing or unreadable"
+
+RESTIC_REPOSITORY=$REPO
+RESTIC_PASSWORD_FILE=$PWFILE
+export RESTIC_REPOSITORY RESTIC_PASSWORD_FILE
+
+# Backend credentials. Absent is not fatal: a local or sftp repository needs none, and
+# failing here would make the app refuse the simplest possible setup.
+if [ -r "$ENVFILE" ]; then
+	# `set -a` is load-bearing. Without it these become shell variables rather than
+	# environment variables and restic runs with no credentials at all -- which the S3
+	# backend reports as a permissions error, sending you to the wrong problem.
+	set -a
+	# shellcheck source=/dev/null
+	. "$ENVFILE"
+	set +a
+fi
+
+if [ -n "$CACHE" ]; then
+	mkdir -p "$CACHE" && chmod 700 "$CACHE" || finish fail "cannot create cache dir $CACHE"
+	RESTIC_CACHE_DIR=$CACHE
+	export RESTIC_CACHE_DIR
+fi
+
+# ---- repository presence ------------------------------------------------------------------
+#
+# restic exit 10 is specifically "repository does not exist". A wrong password is 12 and
+# anything else is some other fault. Only 10 may be answered by creating a repository:
+# initialising on any other error risks writing a SECOND repo alongside the real one, which
+# then appears to work while the history it was meant to protect sits unreferenced.
+repo_state() {
+	_rc=0
+	REPO_ERR=$(restic cat config 2>&1 >/dev/null) || _rc=$?
+	return "$_rc"
+}
+
+ensure_repo() {
+	_rc=0; repo_state || _rc=$?
+	case $_rc in
+		0)  return 0 ;;
+		10) log "repository does not exist, initialising"
+		    restic init >> "$LOGFILE" 2>&1 || finish fail "restic init failed -- see $LOGFILE"
+		    return 0 ;;
+		12) finish fail "wrong repository password ($PWFILE) -- restic exit 12" ;;
+		*)  finish fail "cannot open repository (restic exit $_rc): $REPO_ERR" ;;
+	esac
+}
+
+# ---- actions ------------------------------------------------------------------------------
+
+do_init() {
+	ensure_repo
+	finish ok "repository is present and the password opens it"
+}
+
+do_unlock() {
+	restic unlock >> "$LOGFILE" 2>&1 || finish fail "restic unlock failed -- see $LOGFILE"
+	finish ok "stale locks removed"
+}
+
+PATHS=""
+EXCLUDES=""
+append_path()    { PATHS="$PATHS $1"; }
+append_exclude() { EXCLUDES="$EXCLUDES --exclude=$1"; }
+
+do_backup() {
+	config_get jen     "$NAME" enabled 1
+	config_get tag     "$NAME" tag "$NAME"
+	config_get excache "$NAME" exclude_caches 1
+	config_get kd      "$NAME" keep_daily ''
+	config_get kw      "$NAME" keep_weekly ''
+	config_get km      "$NAME" keep_monthly ''
+	config_get ky      "$NAME" keep_yearly ''
+	config_get kl      "$NAME" keep_last ''
+	config_list_foreach "$NAME" path    append_path
+	config_list_foreach "$NAME" exclude append_exclude
+
+	[ "$jen" = 1 ]   || finish fail "job '$NAME' is disabled"
+	[ -n "$PATHS" ]  || finish fail "job '$NAME' has no paths configured -- nothing to back up"
+
+	ensure_repo
+
+	set -- backup --tag "$tag"
+	[ "$excache" = 1 ] && set -- "$@" --exclude-caches
+	# Word splitting on $EXCLUDES is intentional: each entry is a single --exclude=PATTERN
+	# token built above. A pattern containing whitespace is therefore not supported, which
+	# is a real limitation and is documented in the README rather than hidden here.
+	# shellcheck disable=SC2086
+	set -- "$@" $EXCLUDES $PATHS
+
+	log "restic $*"
+	restic "$@" >> "$LOGFILE" 2>&1 || finish fail "backup failed -- see $LOGFILE"
+
+	# Retention. Skipped entirely when no keep-* is set: `restic forget` with no policy
+	# would remove every snapshot, so an unconfigured field must mean "do nothing" and
+	# never "keep none".
+	set -- forget --prune
+	_any=0
+	[ -n "$kd" ] && { set -- "$@" --keep-daily   "$kd"; _any=1; }
+	[ -n "$kw" ] && { set -- "$@" --keep-weekly  "$kw"; _any=1; }
+	[ -n "$km" ] && { set -- "$@" --keep-monthly "$km"; _any=1; }
+	[ -n "$ky" ] && { set -- "$@" --keep-yearly  "$ky"; _any=1; }
+	[ -n "$kl" ] && { set -- "$@" --keep-last    "$kl"; _any=1; }
+	if [ "$_any" = 1 ]; then
+		log "restic $*"
+		restic "$@" >> "$LOGFILE" 2>&1 || \
+			finish fail "forget/prune failed -- the backup itself SUCCEEDED, see $LOGFILE"
+	else
+		log "no retention policy set; skipping forget (this is not an error)"
+	fi
+
+	finish ok "backup and retention completed"
+}
+
+do_check() {
+	config_get cen    integrity enabled 1
+	config_get subset integrity read_data_subset ''
+	[ "$cen" = 1 ] || finish fail "integrity check is disabled"
+
+	ensure_repo
+	set -- check
+	[ -n "$subset" ] && set -- "$@" --read-data-subset="$subset"
+	log "restic $*"
+	restic "$@" >> "$LOGFILE" 2>&1 || finish fail "integrity check FAILED -- see $LOGFILE"
+	finish ok "integrity check passed${subset:+ (verified $subset of pack data)}"
+}
+
+case $ACTION in
+	backup) do_backup ;;
+	check)  do_check ;;
+	init)   do_init ;;
+	unlock) do_unlock ;;
+	*)      echo "unknown action: $ACTION" >&2; exit 2 ;;
+esac

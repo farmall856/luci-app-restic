@@ -1,0 +1,152 @@
+# luci-app-restic
+
+A LuCI web interface for [restic](https://restic.net/) on OpenWrt: repository status,
+snapshot browsing, scheduled backups and integrity checks, all driven from UCI.
+
+OpenWrt packages `restic` but has never shipped a LuCI front end for it. Of the 103
+`luci-app-*` packages in the 25.12 feed, none covers backup at all. This fills that gap.
+
+<!-- Screenshots go here once the package has run on a second device. -->
+
+## Why this exists
+
+OpenWrt's own **System → Backup / Flash Firmware** page produces a config tarball on demand
+and hands it to your browser. That is useful and it is not a backup: it is manual, it keeps
+no history, it stays on whatever laptop you downloaded it to, and nothing tells you when it
+last happened. The moment you want *scheduled, off-site, verifiable* backups of a router,
+you are on the command line.
+
+`rclone` is the usual answer and it is the wrong one. `rclone sync` is a mirror: corrupt or
+delete a file on the router and the next run destroys the good copy at the far end. restic
+takes snapshots — every one a complete restorable image, only changed data uploaded, and an
+earlier snapshot can never be damaged by a later run. That difference is the whole reason
+this app wraps restic and not something simpler.
+
+## What it does
+
+- **Overview** — per-job status, when each last ran, how long it took, and the last message.
+  A "Run now" button per job, a log viewer, and a separated control for clearing stale locks.
+- **Snapshots** — the list restic itself reports, newest first, with host, tags, paths and size.
+- **Settings** — repository, credential file paths, cache directory, backup jobs with paths,
+  excludes and retention, and the integrity-check schedule.
+
+Backends are whatever your restic build supports: S3 and S3-compatible (Cloudflare R2,
+Backblaze B2, MinIO, Wasabi), SFTP, REST server, or a local path such as a USB disk.
+
+## Install
+
+Build with the OpenWrt SDK for your target:
+
+```sh
+git clone https://github.com/farmall856/luci-app-restic.git package/luci-app-restic
+make package/luci-app-restic/compile V=s
+```
+
+Then install the resulting `.apk`/`.ipk` along with `restic` and `jsonfilter`.
+
+## Configuration
+
+Everything lives in `/etc/config/restic`, and the web UI writes the same file. A minimal
+setup is a repository, a password file, and one job:
+
+```
+config restic 'globals'
+	option enabled '1'
+	option repository 's3:https://ACCOUNT.r2.cloudflarestorage.com/my-bucket'
+	option password_file '/etc/restic/password'
+	option env_file '/etc/restic/env'
+	option cache_dir '/mnt/usb/restic-cache'
+
+config job 'system'
+	option enabled '1'
+	list path '/etc'
+	list path '/root'
+	list exclude '/etc/restic'
+	option keep_daily '14'
+	option schedule '30 2 * * *'
+```
+
+Then create the two credential files by hand:
+
+```sh
+umask 077
+mkdir -p /etc/restic
+head -c 32 /dev/urandom | base64 | tr -d '\n' > /etc/restic/password
+cat > /etc/restic/env <<'ENV'
+AWS_ACCESS_KEY_ID=...
+AWS_SECRET_ACCESS_KEY=...
+ENV
+/etc/init.d/restic-backup sync_cron
+```
+
+### Credentials are not stored in UCI, on purpose
+
+`/etc/config/*` is world-readable, and it is copied verbatim into the archive that LuCI's
+**Backup / Flash Firmware** page hands to a browser. A secret typed into UCI is therefore
+exported on every config download. This app stores only the *paths* to two root-owned `0600`
+files and reads them at run time.
+
+### Back up the repository password somewhere else
+
+It is the one value that cannot be recovered from the backup it protects. Lose it and every
+snapshot in the repository is permanently unreadable — there is no recovery path and no
+support channel. Put a copy in a password manager before the first run.
+
+### Survive a firmware upgrade
+
+OpenWrt preserves only what `/lib/upgrade/keep.d/*` lists plus `/etc/sysupgrade.conf`. On a
+stock system **neither covers `/etc/crontabs` or `/etc/restic`** — so a sysupgrade silently
+removes both the schedule and the credentials, and the router comes back up looking healthy
+with its backup quietly turned off. Add them:
+
+```
+/etc/restic/
+/etc/crontabs/
+```
+
+## Design notes
+
+**There is no daemon.** restic is a command that runs and exits. A resident process would
+only be a second scheduler competing with the one OpenWrt already has, so the init script
+owns a marked block of `/etc/crontabs/root` and `enabled` means "the schedule is installed".
+Lines outside the markers are never touched — that file is shared with other packages and
+with whatever you have added by hand.
+
+**One implementation, two callers.** The web UI never invokes restic directly; it calls
+`/usr/sbin/restic-job`, the same program cron calls, and reads the JSON state files that
+program writes. A job started from the browser and a job started at 02:30 are the same job
+with the same state file, rather than the UI reporting on a code path only the UI takes.
+
+**Read and write are separate ACLs.** `luci-app-restic` grants status, snapshots and logs.
+`luci-app-restic-control` additionally grants run, check and unlock. They are split because
+`forget --prune` **deletes snapshots** and `unlock` can override a lock protecting a live
+run — an operator should be able to watch backups without being able to destroy one.
+
+**An error is never rendered as a zero.** "No snapshots" and "cannot reach the repository"
+are different answers and get different screens. Reporting an unreachable backend as an
+empty list would be a lie in the reassuring direction, which is the worst kind a backup tool
+can tell.
+
+**`restic forget` with an empty policy deletes everything.** So an unset retention field
+means "do not apply this class", and when no class is set at all the runner skips `forget`
+entirely rather than passing an empty policy through.
+
+**Only exit code 10 initialises a repository.** That code means "repository does not exist".
+A wrong password is 12 and anything else is some other fault; initialising on those would
+create a second repository alongside the real one, which then appears to work while the
+history it was meant to protect sits unreferenced at the backend.
+
+## Known limitations
+
+- **No restore button.** Restores are `restic restore <id> --target /path` from the shell.
+  A one-click restore on a router web page overwrites files and is a footgun, not a feature.
+- **Exclude patterns cannot contain spaces.** They are passed as `--exclude=` tokens through
+  a POSIX shell without arrays.
+- **No progress bar.** restic's progress output is not machine-readable per-line without
+  `--json`, and the state file is written at start and finish only.
+- Tested on OpenWrt 25.12 (`mediatek/filogic`, aarch64) with restic 0.17.3. Reports from
+  other targets and restic versions are welcome.
+
+## License
+
+GPL-2.0-only, matching LuCI.

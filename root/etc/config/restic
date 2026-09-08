@@ -1,0 +1,57 @@
+# restic backup configuration.
+#
+# Credentials are deliberately NOT stored here. /etc/config/* is world-readable on OpenWrt
+# and is included verbatim in the config archive that LuCI's "Backup / Flash Firmware" page
+# hands to a browser -- putting an S3 key here would export it on every config download.
+# The repository password and the backend credentials live in separate root-only files
+# named below.
+
+config restic 'globals'
+	option enabled '0'
+	# Any repository string restic understands: s3:..., b2:..., sftp:..., rest:..., or a
+	# local path. See https://restic.readthedocs.io/en/stable/030_preparing_a_new_repo.html
+	option repository ''
+	# 0600 root:root, one line, the repository password and nothing else. restic reads the
+	# whole file minus a trailing newline, so a comment here becomes part of the password.
+	option password_file '/etc/restic/password'
+	# 0600 root:root, KEY=value lines sourced with `set -a`. Backend credentials go here:
+	# AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY for S3 and R2, B2_ACCOUNT_ID /
+	# B2_ACCOUNT_KEY for Backblaze, and so on.
+	option env_file '/etc/restic/env'
+	# restic's cache is the index of every snapshot and grows without bound. On most
+	# routers the overlay is a small NAND partition, so point this at external storage.
+	# Leaving it empty means restic runs UNCACHED and re-fetches the whole index on every
+	# run -- correct, but slow and expensive against a metered backend.
+	option cache_dir '/tmp/restic-cache'
+	# Optional. Run after every job as: <command> <backup|check> <ok|fail> <message>
+	# Use it to reach whatever already watches this network. Left empty, nothing is called
+	# and a failure is visible only in the log.
+	option notify_command ''
+
+config job 'system'
+	option enabled '1'
+	option path '/etc'
+	list path '/root'
+	option exclude_caches '1'
+	# One glob per line in LuCI; one `list exclude` entry per pattern here.
+	list exclude '/etc/restic'
+	option tag 'system'
+	# Retention, applied by `restic forget --prune` after each successful backup.
+	# Empty means that class is not kept at all -- leave all five empty and forget is
+	# skipped entirely rather than deleting every snapshot.
+	option keep_daily '14'
+	option keep_weekly '8'
+	option keep_monthly '12'
+	option keep_yearly ''
+	option keep_last ''
+	# Crontab expression. Written to /etc/crontabs/root by the init script under a marker
+	# comment, so hand-added cron lines are never disturbed.
+	option schedule '30 2 * * *'
+
+config check 'integrity'
+	option enabled '1'
+	# --read-data-subset actually downloads and verifies this share of the pack files, so
+	# it detects bit rot at the backend rather than only confirming the index is
+	# self-consistent. Empty means structure-only, which is much cheaper and much weaker.
+	option read_data_subset '5%'
+	option schedule '10 3 * * 1'

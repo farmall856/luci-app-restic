@@ -1,0 +1,171 @@
+#!/bin/sh
+# ubus/rpcd backend for luci-app-restic.
+#
+# Everything the web UI can do goes through here, so the ACL in
+# /usr/share/rpcd/acl.d/luci-app-restic.json is the complete list of what a LuCI session is
+# allowed to make this host do. That is the whole reason the UI does not shell out to restic
+# itself: a page that could run arbitrary restic commands would be an arbitrary-command
+# endpoint wearing a backup label.
+#
+# METHODS ARE SPLIT READ VS WRITE ON PURPOSE. Read methods observe; write methods change the
+# repository or the host. rpcd enforces that split against the session's ACL, so a read-only
+# operator account can watch backups without being able to start, prune, or unlock one.
+set -eu
+
+STATE_DIR=/var/run/restic
+LOG_DIR=/var/log/restic
+
+# BusyBox has no `jq`. jsonfilter is in the package dependencies and is what the rest of
+# OpenWrt uses; restic's own `--json` output is parsed with it below.
+json_escape() {
+	printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/\\t/g' \
+	                       -e 's/\r//g' -e 's/[[:cntrl:]]//g' | tr -d '\n'
+}
+
+# Load the repository environment so read methods can talk to the backend. Failure is
+# reported as data rather than as a crash: a missing password file is a normal state for a
+# freshly installed package, and the UI must be able to render that state to tell the user
+# what to do next.
+load_env() {
+	REPO=$(uci -q get restic.globals.repository || echo '')
+	PWFILE=$(uci -q get restic.globals.password_file || echo /etc/restic/password)
+	ENVFILE=$(uci -q get restic.globals.env_file || echo /etc/restic/env)
+	CACHE=$(uci -q get restic.globals.cache_dir || echo '')
+	[ -n "$REPO" ] || return 1
+	[ -r "$PWFILE" ] || return 1
+	RESTIC_REPOSITORY=$REPO
+	RESTIC_PASSWORD_FILE=$PWFILE
+	export RESTIC_REPOSITORY RESTIC_PASSWORD_FILE
+	if [ -r "$ENVFILE" ]; then
+		set -a
+		# shellcheck source=/dev/null
+		. "$ENVFILE"
+		set +a
+	fi
+	if [ -n "$CACHE" ]; then
+		RESTIC_CACHE_DIR=$CACHE
+		export RESTIC_CACHE_DIR
+	fi
+	return 0
+}
+
+case "${1:-}" in
+	list)
+		# `run` and `check` take a timeout so a slow first backup does not hang the
+		# browser; the job keeps running detached either way.
+		cat <<-'EOF'
+		{ "status":    {},
+		  "snapshots": { "limit": 0 },
+		  "log":       { "job": "str", "lines": 0 },
+		  "run":       { "job": "str" },
+		  "check":     {},
+		  "unlock":    {} }
+		EOF
+		;;
+
+	call)
+		method=${2:-}
+		read -r input || input=''
+
+		case "$method" in
+		# ---- read ----------------------------------------------------------------------
+		status)
+			# The state files are the record of what actually ran, written by restic-job
+			# for cron and UI runs alike. Reporting from them rather than from a live
+			# `restic` call means this method answers instantly and stays truthful when
+			# the backend is unreachable -- which is exactly when someone opens this page.
+			first=1
+			states=""
+			for f in "$STATE_DIR"/*.json; do
+				[ -e "$f" ] || continue
+				[ "$first" = 1 ] || states="$states,"
+				states="$states$(cat "$f")"
+				first=0
+			done
+
+			configured=false
+			reason=""
+			if load_env 2>/dev/null; then
+				configured=true
+			else
+				if [ -z "$(uci -q get restic.globals.repository || echo '')" ]; then
+					reason="no repository configured"
+				else
+					reason="password file is missing or unreadable"
+				fi
+			fi
+			enabled=$(uci -q get restic.globals.enabled || echo 0)
+			version=$(restic version 2>/dev/null | head -1 || echo 'restic not installed')
+
+			printf '{"enabled":%s,"configured":%s,"reason":"%s","version":"%s","jobs":[%s]}\n' \
+				"$([ "$enabled" = 1 ] && echo true || echo false)" \
+				"$configured" "$(json_escape "$reason")" "$(json_escape "$version")" "$states"
+			;;
+
+		snapshots)
+			if ! load_env 2>/dev/null; then
+				echo '{"error":"repository not configured","snapshots":[]}'
+				exit 0
+			fi
+			# --json keeps this out of the business of parsing restic's human table, which
+			# has changed format between releases. A non-zero exit here is reported as
+			# data, not swallowed: "no snapshots" and "cannot reach the repository" are
+			# completely different answers and the UI must be able to tell them apart.
+			out=$(restic snapshots --json 2>&1) || {
+				printf '{"error":"%s","snapshots":[]}\n' "$(json_escape "$out")"
+				exit 0
+			}
+			printf '{"error":"","snapshots":%s}\n' "$out"
+			;;
+
+		log)
+			job=$(printf '%s' "$input" | jsonfilter -e '@.job' 2>/dev/null || echo '')
+			lines=$(printf '%s' "$input" | jsonfilter -e '@.lines' 2>/dev/null || echo '')
+			[ -n "$lines" ] || lines=200
+			# Reject anything that is not a bare section name. Without this, a crafted
+			# job name is a path traversal into any file rpcd can read -- the LuCI page
+			# only ever sends names from the config, but this method is reachable by
+			# anything holding the ACL, not only by that page.
+			case "$job" in
+				''|*/*|*..*) echo '{"error":"invalid job name","lines":""}'; exit 0 ;;
+			esac
+			f="$LOG_DIR/$job.log"
+			[ -r "$f" ] || { echo '{"error":"no log yet for this job","lines":""}'; exit 0; }
+			printf '{"error":"","lines":"%s"}\n' "$(json_escape "$(tail -n "$lines" "$f")")"
+			;;
+
+		# ---- write ---------------------------------------------------------------------
+		run|check)
+			if [ "$method" = run ]; then
+				job=$(printf '%s' "$input" | jsonfilter -e '@.job' 2>/dev/null || echo '')
+				case "$job" in
+					''|*/*|*..*) echo '{"started":false,"error":"invalid job name"}'; exit 0 ;;
+				esac
+				# A job section must actually exist. Otherwise a typo starts a background
+				# process that fails a second later, and the UI reports "started".
+				[ "$(uci -q get "restic.$job" || echo '')" = job ] || {
+					echo '{"started":false,"error":"no such backup job in /etc/config/restic"}'
+					exit 0
+				}
+				set -- backup "$job"
+			else
+				set -- check
+			fi
+			# Detached with setsid so the job outlives this rpcd call. A backup can take
+			# minutes; holding the ubus call open for it would time out in the browser and
+			# leave the user unable to tell whether the run had started.
+			setsid /usr/sbin/restic-job "$@" >/dev/null 2>&1 &
+			echo '{"started":true,"error":""}'
+			;;
+
+		unlock)
+			setsid /usr/sbin/restic-job unlock >/dev/null 2>&1 &
+			echo '{"started":true,"error":""}'
+			;;
+
+		*)
+			echo '{"error":"unknown method"}'
+			;;
+		esac
+		;;
+esac

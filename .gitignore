@@ -1,0 +1,5 @@
+# Build output from the OpenWrt SDK
+*.ipk
+*.apk
+/ipkg-*/
+.pkgdir/
