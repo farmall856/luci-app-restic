@@ -81,9 +81,30 @@ cd "$SDK_DIR"
 # luci.mk lives in the luci feed, and the Makefile includes it, so the feed must be installed
 # before the package will even parse. Only the feeds actually needed are installed: `-a`
 # pulls in thousands of packages and turns a two-minute build into a long one.
-if [ ! -f feeds/luci.index ] && [ ! -d package/feeds/luci ]; then
-	echo "==> updating feeds (luci, packages)"
-	./scripts/feeds update luci packages >/dev/null
+#
+# THE FEED SEQUENCE BELOW WAS ARRIVED AT EMPIRICALLY. Getting it wrong produces errors that
+# all point at the wrong thing, so the reasoning is recorded rather than just the commands.
+#
+#   Only `luci` + `packages`   ->  lucihttp: fatal error: ucode/module.h: No such file
+#                                  cgi-io:   CMake Error: "ubus_include_dir-NOTFOUND"
+#     The SDK ships NO core package sources and its target staging_dir has no headers at
+#     all. `base` is declared in the SDK's own feeds.conf as
+#     `src-git --root=package base .../openwrt.git` and is what supplies ucode, ubus, uci
+#     and libubox. Reading those errors as broken dependencies or a broken SDK is the trap;
+#     they are a feed that was never fetched.
+#
+#   `feeds install -a -p base`  ->  uboot-mediatek prereq fails
+#     That installs all 312 base packages including bootloaders, which defconfig then
+#     selects and tries to build. Install only what LuCI's C dependencies actually link
+#     against.
+#
+# The named set below is the minimum that builds luci-base cleanly: ucode/ubus/uci/libubox
+# for lucihttp and cgi-io, iwinfo for rpcd-mod-luci, rpcd and libnl-tiny for their
+# dependencies. Everything else resolves from the luci and packages feeds.
+if [ ! -d package/feeds/luci ] || [ ! -d package/feeds/base ]; then
+	echo "==> updating feeds (base, luci, packages)"
+	./scripts/feeds update base luci packages >/dev/null
+	./scripts/feeds install ucode ubus uci libubox iwinfo rpcd libnl-tiny >/dev/null
 	./scripts/feeds install -a -p luci >/dev/null
 fi
 

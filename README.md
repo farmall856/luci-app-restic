@@ -53,6 +53,21 @@ Host build dependencies: `zstd wget make gcc python3 git rsync unzip file`. `wge
 specifically must be **GNU** wget — the SDK tests `wget --version | grep GNU`, so curl does
 not substitute, and `FORCE=1` does not override that check.
 
+### Signing
+
+`build.sh` signs with the key the SDK generates at extraction time, which is **ephemeral** —
+a fresh SDK download produces a different key. So the resulting package installs with
+`apk add --allow-untrusted ./luci-app-restic-*.apk` and nothing more.
+
+That is fine for building your own, and **not** fine for distributing. Publishing this
+properly needs a stable signing key whose public half consumers add to `/etc/apk/keys/`.
+Until that exists, treat `--allow-untrusted` plus a published sha256 as the honest story
+rather than pretending the signature means something.
+
+Note that `UNTRUSTED signature` from apk has two completely different causes and the message
+does not distinguish them: a package signed by a key you do not trust (this case, fixed by
+the key or by `--allow-untrusted`), and a file that is not a package at all (see below).
+
 ### Trying it without the SDK
 
 ```sh

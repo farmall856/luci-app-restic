@@ -3,3 +3,6 @@
 *.apk
 /ipkg-*/
 .pkgdir/
+
+# Built packages. Reproducible from build.sh; binaries stay out of git.
+dist/
