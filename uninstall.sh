@@ -10,12 +10,13 @@ PURGE=0
 [ "${1:-}" = "--purge" ] && PURGE=1
 
 echo "Removing:"
-# The schedule first: leaving cron entries behind that call a script about to be deleted
-# would produce a failing job every night with no obvious cause.
+# The scheduler first: leaving a crond running over a crontab that calls a script about to
+# be deleted would produce a failing job every night with no obvious cause.
 if [ -x /etc/init.d/restic-backup ]; then
 	/etc/init.d/restic-backup stop >/dev/null 2>&1 || true
-	echo "  crontab block removed"
+	echo "  scheduler stopped"
 fi
+rm -rf /etc/restic/crontabs && echo "  removed /etc/restic/crontabs (this package's own crontab)" 
 
 for f in /www/luci-static/resources/view/restic/overview.js \
          /www/luci-static/resources/view/restic/snapshots.js \

@@ -44,8 +44,9 @@ config job 'system'
 	option keep_monthly '12'
 	option keep_yearly ''
 	option keep_last ''
-	# Crontab expression. Written to /etc/crontabs/root by the init script under a marker
-	# comment, so hand-added cron lines are never disturbed.
+	# Crontab expression, in the router local time. Written to this package's OWN crontab at
+	# /etc/restic/crontabs/root and run by its own crond instance. The system crontab at
+	# /etc/crontabs/root is never touched.
 	option schedule '30 2 * * *'
 
 config check 'integrity'

@@ -160,11 +160,23 @@ with its backup quietly turned off. Add them:
 
 ## Design notes
 
-**There is no daemon.** restic is a command that runs and exits. A resident process would
-only be a second scheduler competing with the one OpenWrt already has, so the init script
-owns a marked block of `/etc/crontabs/root` and `enabled` means "the schedule is installed".
-Lines outside the markers are never touched — that file is shared with other packages and
-with whatever you have added by hand.
+**The system crontab is never touched.** `/etc/crontabs/root` is a single shared file that
+OpenWrt, other packages and the administrator all write to by hand. A package that rewrites
+it — however well-marked its block — is one sed expression away from deleting somebody
+else's jobs, and the damage is silent. This package runs **its own `crond`** over **its own
+directory**, `/etc/restic/crontabs/`.
+
+That needs a directory rather than just a file, because BusyBox `crond` drops privileges to
+the user its crontab is *named for*. Verified on hardware: `/etc/crontabs/nobody` ran its job
+as `nobody`, and a file named for a non-existent user is skipped with `ignoring file 'X' (no
+such user)` — silently, from the schedule's point of view. A `restic` user could not read a
+root-owned `0600` password file. `crond -c DIR` with the file named `root` inside it gives a
+root job in a file nothing else writes to; also verified on hardware, running alongside the
+system crond without disturbing it. The cost is one extra BusyBox process, ~1.3 MB VSZ shared.
+
+A side effect worth having: `enabled` now means something real. The init script supervises an
+actual process under procd, so start/stop/status describe a daemon rather than describing
+whether some lines are present in a file somebody else owns.
 
 **One implementation, two callers.** The web UI never invokes restic directly; it calls
 `/usr/sbin/restic-job`, the same program cron calls, and reads the JSON state files that

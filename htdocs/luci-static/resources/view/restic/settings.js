@@ -94,7 +94,7 @@ return view.extend({
 		o.modalonly = true;
 
 		o = s.option(form.Value, 'schedule', _('Schedule'),
-			_('Crontab expression, in the router local time. Written to <code>/etc/crontabs/root</code> inside a marked block; lines outside that block are never touched.'));
+			_('Crontab expression, in the router local time. Written to this package&#39;s own crontab at <code>/etc/restic/crontabs/root</code>, run by its own scheduler. The system crontab at <code>/etc/crontabs/root</code> is never modified.'));
 		o.placeholder = '30 2 * * *';
 
 		/* Retention. Every field is deliberately optional and empty means "do not apply
