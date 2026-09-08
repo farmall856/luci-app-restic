@@ -35,14 +35,53 @@ Backblaze B2, MinIO, Wasabi), SFTP, REST server, or a local path such as a USB d
 
 ## Install
 
-Build with the OpenWrt SDK for your target:
+### Build the package (this is the supported way)
 
 ```sh
-git clone https://github.com/farmall856/luci-app-restic.git package/luci-app-restic
-make package/luci-app-restic/compile V=s
+git clone https://github.com/farmall856/luci-app-restic.git
+cd luci-app-restic
+./build.sh                                   # defaults to 25.12.5, mediatek/filogic
+RELEASE=25.12.5 TARGET=ath79/generic ./build.sh
 ```
 
-Then install the resulting `.apk`/`.ipk` along with `restic` and `jsonfilter`.
+`build.sh` fetches the official OpenWrt SDK for that target, **verifies its sha256 against
+the published `sha256sums` before unpacking** — it is a toolchain that will execute on your
+machine — installs the luci feed, and leaves the package in `dist/`. Copy it to the router
+and `apk add ./luci-app-restic-*.apk`, together with `restic` and `jsonfilter`.
+
+Host build dependencies: `zstd wget make gcc python3 git rsync unzip file`. `wget`
+specifically must be **GNU** wget — the SDK tests `wget --version | grep GNU`, so curl does
+not substitute, and `FORCE=1` does not override that check.
+
+### Trying it without the SDK
+
+```sh
+./install.sh --dry-run     # show what would be written
+./install.sh
+./uninstall.sh             # add --purge to remove /etc/config/restic too
+```
+
+`install.sh` copies the files into place after validating every JSON file with the router's
+own `jsonfilter` and every script with `sh -n`, then reloads rpcd and verifies `luci.restic`
+is actually on ubus before declaring success. That last check matters: a malformed rpcd ACL
+does not break this page, it breaks **rpcd**, and broken rpcd breaks all of LuCI including
+the page you would use to fix it.
+
+**This is a development convenience, not a release.** `apk` does not know the files exist, so
+`apk upgrade` will not touch them, and a sysupgrade removes everything outside `/etc` unless
+listed in `/etc/sysupgrade.conf`. Build the package for anything you intend to keep.
+
+### Do not feed the source tarball to apk
+
+A source archive handed to `apk add` or to LuCI's **Upload Package…** button fails with:
+
+```
+ERROR: /tmp/luci-app-restic.tar.gz: UNTRUSTED signature
+```
+
+That reads like a signing-key problem and actually means *this is not a package* — no
+`.PKGINFO`, no signature section. `--allow-untrusted` does not help, because there is no
+package metadata to trust.
 
 ## Configuration
 
