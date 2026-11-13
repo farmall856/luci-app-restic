@@ -27,6 +27,10 @@ config restic 'globals'
 	# Use it to reach whatever already watches this network. Left empty, nothing is called
 	# and a failure is visible only in the log.
 	option notify_command ''
+	# Where each job's last result is kept for the web page. Persistent by default, so the
+	# page still knows a weekly check ran after the router restarts. Leave unset for the
+	# default.
+	# option state_dir '/etc/restic/state'
 
 config job 'system'
 	option enabled '1'

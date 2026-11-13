@@ -183,6 +183,12 @@ whether some lines are present in a file somebody else owns.
 program writes. A job started from the browser and a job started at 02:30 are the same job
 with the same state file, rather than the UI reporting on a code path only the UI takes.
 
+**The state files are persistent** (`/etc/restic/state`, or `globals.state_dir`). Until 1.3.1
+they were in `/var/run/restic`, in RAM, and every reboot reset every job to "never run". For a
+weekly integrity check that meant up to a week of a page saying the check had never run, while
+the syslog showed it passing every Monday. A record still at "running" from before the
+current boot is reported as interrupted, since that run cannot still be going.
+
 **Read and write are separate ACLs.** `luci-app-restic` grants status, snapshots and logs.
 `luci-app-restic-control` additionally grants run, check and unlock. They are split because
 `forget --prune` **deletes snapshots** and `unlock` can override a lock protecting a live

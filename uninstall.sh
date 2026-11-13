@@ -32,7 +32,8 @@ rmdir /www/luci-static/resources/view/restic 2>/dev/null || true
 
 if [ "$PURGE" = 1 ]; then
 	rm -f /etc/config/restic && echo "  removed /etc/config/restic"
-	rm -rf /var/run/restic /var/log/restic && echo "  removed state and logs"
+	sd=$(uci -q get restic.globals.state_dir 2>/dev/null || echo /etc/restic/state)
+	rm -rf "${sd:-/etc/restic/state}" /var/run/restic /var/log/restic && echo "  removed state and logs"
 else
 	echo "  kept /etc/config/restic (pass --purge to remove it)"
 fi

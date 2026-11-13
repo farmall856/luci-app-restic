@@ -12,7 +12,13 @@
 # operator account can watch backups without being able to start, prune, or unlock one.
 set -eu
 
-STATE_DIR=/var/run/restic
+# The last result of each job, one JSON file per job, written by restic-job. It is kept on
+# persistent storage because a record in RAM is lost at every reboot, and the page then reports
+# "never run" for a job that has run every week -- a weekly check would read so for up to seven
+# days after any restart. One small file per job run is negligible flash wear. Configurable as
+# globals.state_dir; the default sits beside the package's crontab.
+STATE_DIR=$(uci -q get restic.globals.state_dir 2>/dev/null || echo /etc/restic/state)
+[ -n "$STATE_DIR" ] || STATE_DIR=/etc/restic/state
 LOG_DIR=/var/log/restic
 
 # BusyBox has no `jq`. jsonfilter is in the package dependencies and is what the rest of
@@ -74,12 +80,22 @@ case "${1:-}" in
 			# for cron and UI runs alike. Reporting from them rather than from a live
 			# `restic` call means this method answers instantly and stays truthful when
 			# the backend is unreachable -- which is exactly when someone opens this page.
+			#
+			# A record left at "running" by a run the router restarted during would otherwise
+			# show "running" for ever, now that records survive a reboot. A run that started
+			# before this boot cannot still be running, so it is reported as interrupted.
+			boot=$(( $(date +%s) - $(cut -d. -f1 /proc/uptime) ))
 			first=1
 			states=""
 			for f in "$STATE_DIR"/*.json; do
 				[ -e "$f" ] || continue
+				s=$(cat "$f")
+				if [ "$(printf '%s' "$s" | jsonfilter -e '@.status' 2>/dev/null)" = running ] &&
+				   [ "$(printf '%s' "$s" | jsonfilter -e '@.started' 2>/dev/null || echo 0)" -lt "$boot" ]; then
+					s=$(printf '%s' "$s" | sed 's/"status":"running","message":"[^"]*"/"status":"fail","message":"interrupted: the router restarted during this run"/')
+				fi
 				[ "$first" = 1 ] || states="$states,"
-				states="$states$(cat "$f")"
+				states="$states$s"
 				first=0
 			done
 
