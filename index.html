@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>luci-app-restic 1.4.0 apk feed</title>
+</head>
+<body>
+<h1>luci-app-restic 1.4.0 apk feed</h1>
+<p>A signed apk feed for <strong>luci-app-restic 1.4.0</strong> on OpenWrt 25.12 or later.
+The index and package are signed with the project's stable key; the public key is below.</p>
+<ul>
+<li><a href="packages.adb">packages.adb</a> — feed index (SHA-256 <code>7dd4940c6cb6b12ed6c2bed957feb572bb93e6a5561875f7334df002a1996ae2</code>)</li>
+<li><a href="luci-app-restic-1.4.0-r1.apk">luci-app-restic-1.4.0-r1.apk</a> — package (SHA-256 <code>ee851db9d92ed799be7e22015ee9b50304fef862bd2b3f5935e9be5edc41bb98</code>)</li>
+<li><a href="luci-app-restic.pem">luci-app-restic.pem</a> — public key (SHA-256 <code>16c119fa520b5b9b20863bf43963bb4e0aa57c191021a7981b322d6cd38c4dbc</code>)</li>
+</ul>
+<h2>Install</h2>
+<p>On the router as root, set up the private keys directory (the project key plus copies of
+OpenWrt's official keys), then install from the feed without <code>--allow-untrusted</code>:</p>
+<pre>
+mkdir -p /etc/restic/apk-keys
+wget -O /etc/restic/apk-keys/luci-app-restic.pem \
+  https://farmall856.github.io/luci-app-restic/luci-app-restic.pem
+cp /etc/apk/keys/*.pem /etc/restic/apk-keys/
+
+sha256sum /etc/restic/apk-keys/luci-app-restic.pem
+# must print 16c119fa520b5b9b20863bf43963bb4e0aa57c191021a7981b322d6cd38c4dbc
+
+apk add --repository https://farmall856.github.io/luci-app-restic/packages.adb \
+  --keys-dir /etc/restic/apk-keys restic jsonfilter luci-app-restic
+</pre>
+<h2>Update and firmware upgrade</h2>
+<pre>
+luci-app-restic-feed update
+owut upgrade --remove luci-app-restic,restic
+</pre>
+<p>The key stays in <code>/etc/restic/apk-keys/</code> rather than <code>/etc/apk/keys/</code>
+so it is trusted only on these explicit commands, not globally.</p>
+</body>
+</html>
