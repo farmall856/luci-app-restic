@@ -47,14 +47,16 @@ for c in jsonfilter uci restic; do
 done
 
 for f in "$SRC"/root/usr/share/rpcd/acl.d/*.json "$SRC"/root/usr/share/luci/menu.d/*.json; do
-	if jsonfilter -i "$f" -e '@' >/dev/null 2>&1; then say "valid JSON: ${f#$SRC/}"
-	else say "INVALID JSON: ${f#$SRC/}"; fail=1; fi
+	if jsonfilter -i "$f" -e '@' >/dev/null 2>&1; then say "valid JSON: ${f#"$SRC"/}"
+	else say "INVALID JSON: ${f#"$SRC"/}"; fail=1; fi
 done
 
 for f in "$SRC"/root/usr/sbin/restic-job "$SRC"/root/usr/libexec/rpcd/luci.restic \
-         "$SRC"/root/etc/init.d/restic-backup; do
-	if sh -n "$f" 2>/dev/null; then say "parses: ${f#$SRC/}"
-	else say "SYNTAX ERROR: ${f#$SRC/}"; fail=1; fi
+         "$SRC"/root/usr/bin/luci-app-restic-feed \
+         "$SRC"/root/etc/init.d/restic-backup \
+         "$SRC"/root/etc/init.d/luci-app-restic-reinstall; do
+	if sh -n "$f" 2>/dev/null; then say "parses: ${f#"$SRC"/}"
+	else say "SYNTAX ERROR: ${f#"$SRC"/}"; fail=1; fi
 done
 
 # An existing /etc/config/restic is the user's, not ours. Overwriting it would silently
@@ -76,14 +78,19 @@ for f in "$SRC"/htdocs/luci-static/resources/view/restic/*.js; do
 	say "-> /www/luci-static/resources/view/restic/$(basename "$f")"
 done
 
-for rel in usr/sbin/restic-job usr/libexec/rpcd/luci.restic etc/init.d/restic-backup; do
+for rel in usr/sbin/restic-job usr/libexec/rpcd/luci.restic \
+           usr/bin/luci-app-restic-feed \
+           etc/init.d/restic-backup etc/init.d/luci-app-restic-reinstall \
+           etc/uci-defaults/40_luci-app-restic; do
 	run mkdir -p "/$(dirname "$rel")"
 	run cp "$SRC/root/$rel" "/$rel"
 	run chmod 755 "/$rel"
 	say "-> /$rel (755)"
 done
 
-for rel in usr/share/luci/menu.d/luci-app-restic.json usr/share/rpcd/acl.d/luci-app-restic.json; do
+for rel in usr/share/luci/menu.d/luci-app-restic.json usr/share/rpcd/acl.d/luci-app-restic.json \
+           usr/share/luci-app-restic/feed etc/restic/apk-keys/luci-app-restic.pem \
+           lib/upgrade/keep.d/luci-app-restic; do
 	run mkdir -p "/$(dirname "$rel")"
 	run cp "$SRC/root/$rel" "/$rel"
 	run chmod 644 "/$rel"
@@ -104,9 +111,31 @@ fi
 # the app is invisible and every call returns "access denied" -- which looks like a broken
 # package rather than a stale cache.
 echo "Activating:"
+# The uci-defaults script is what the package's postinst runs on install: rpcd reload, the LuCI
+# caches, the crontab, the 1.3.0 state migration and (when enabled) starting the scheduler. A
+# file-based install has to do the same things, and running the same script is the only way to
+# keep the two paths from drifting.
+run /etc/uci-defaults/40_luci-app-restic
 run /etc/init.d/rpcd reload
 run rm -f /tmp/luci-indexcache /tmp/luci-indexcache.gz
 [ -d /tmp/luci-modulecache ] && run rm -rf /tmp/luci-modulecache
+
+# ---- schedule ----------------------------------------------------------------------------
+#
+# Enabling the app in Settings only writes /etc/config/restic. The schedules it describes are
+# read by this package's OWN crond, which is a procd service and has no /etc/rc.d entry until it
+# is enabled once -- so "enabled 1" plus a schedule that never runs is the state a file-based
+# install lands in without these two commands. They are skipped when the app is disabled, so an
+# upgrade cannot start a scheduler the administrator turned off.
+if [ "$(uci -q get restic.globals.enabled 2>/dev/null || echo 0)" = 1 ]; then
+	echo "Schedule:"
+	run /etc/init.d/restic-backup enable
+	# reload rewrites the crontab and starts the daemon; it also stops it if disabled.
+	run /etc/init.d/restic-backup reload
+	say "scheduler enabled and started"
+else
+	say "scheduler not started (globals.enabled is 0)"
+fi
 
 [ "$DRY" = 1 ] && { echo "Dry run complete. Nothing was written."; exit 0; }
 
@@ -134,4 +163,6 @@ fi
 
 echo
 echo "Installed. Open LuCI -> Services -> Restic Backup."
-echo "Nothing is scheduled: /etc/config/restic ships with enabled='0'."
+echo "Nothing is scheduled yet: /etc/config/restic ships with enabled='0'."
+echo "Turning it on in Settings enables and starts this package's own crond; the system"
+echo "crontab at /etc/crontabs/root is never used."

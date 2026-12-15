@@ -37,7 +37,7 @@ return view.extend({
 		s.addremove = false;
 
 		o = s.option(form.Flag, 'enabled', _('Enabled'),
-			_('Installs the schedules below into the system crontab. Turning this off removes them; it does not delete any configuration or any snapshot.'));
+			_('Starts and stops this package\'s own backup scheduler: its own crond reads the schedules below from /etc/restic/crontabs/root, never the system crontab at /etc/crontabs/root. Turning it off stops the scheduler and removes it from the boot sequence; it does not delete any configuration or any snapshot.'));
 		o.rmempty = false;
 
 		o = s.option(form.Value, 'repository', _('Repository'),
@@ -59,8 +59,8 @@ return view.extend({
 		o.placeholder = '/tmp/restic-cache';
 
 		o = s.option(form.Value, 'notify_command', _('Notify command'),
-			_('Optional. Run after every job as <code>&lt;command&gt; &lt;backup|check&gt; &lt;ok|fail&gt; &lt;message&gt;</code>, so results can reach whatever already monitors this network. Its failure is logged and never fails the job it reports on.'));
-		o.placeholder = '/usr/bin/my-alert-hook';
+			_('Optional. Run after every job as <code>&lt;command&gt; &lt;backup|check&gt; &lt;ok|fail&gt; &lt;message&gt;</code>, so results can reach whatever already monitors this network. The value is executed by <code>sh -c</code> with those three words appended as <code>$1</code> (action), <code>$2</code> (status) and <code>$3</code> (message): a command that does not read them receives them as extra arguments, so use a script of its own or the <code>sh -c</code> form shown in the placeholder. Its failure is logged and never fails the job it reports on.'));
+		o.placeholder = 'sh -c \'printf "%s" "$3" | curl -fsS -d @- https://ntfy.sh/topic\' _';
 
 		/* ---- backup jobs ------------------------------------------------------------- */
 
@@ -116,6 +116,18 @@ return view.extend({
 			var opt = s.option(form.Value, spec[0], spec[1], spec[2]);
 			opt.datatype = 'uinteger';
 			opt.modalonly = true;
+			/* 0 is not "keep none": restic treats a zero keep count as unspecified and, on its
+			 * own, exits 1 with "no policy was specified" -- turning a backup that succeeded
+			 * into a job recorded as failed. Empty already means "do not apply this class"
+			 * (and with every field empty, forget is skipped entirely), so a 0 is rejected
+			 * here and also treated as empty by restic-job. */
+			opt.validate = function(sectionId, value) {
+				if (value === '' || value === null || value === undefined)
+					return true;
+				return (/^[0-9]+$/.test(value) && parseInt(value, 10) > 0)
+					? true
+					: _('Enter a whole number of 1 or more, or leave empty to skip this class');
+			};
 		});
 
 		o = s.option(form.DummyValue, '_retention_note', ' ');
@@ -145,18 +157,23 @@ return view.extend({
 		return m.render();
 	},
 
-	/* The crontab is rewritten from the config on apply, so the schedule the user just
-	 * typed is the schedule that actually runs. Without this the page would save a new
-	 * time while cron kept the old one -- the config and the behaviour disagreeing, with
-	 * the UI showing the wrong one of the two. */
+	/* The schedule is run by this package's own crond, not by the system crontab, so applying
+	 * settings has to do two things: rewrite the crontab from the config that was just saved,
+	 * and start or stop the daemon when `enabled` changed. `reload` does both -- the init
+	 * script's reload_service rewrites the file and then starts or stops accordingly. Calling
+	 * sync_cron here instead would leave a freshly enabled schedule with no daemon reading it,
+	 * which looks exactly like a backup that never runs.
+	 *
+	 * This needs `file` exec permission for the init script in the luci-app-restic-control
+	 * ACL; without it the call is refused and the user gets the warning below instead. */
 	handleSaveApply: function(ev, mode) {
 		var self = this;
 		return this.super('handleSaveApply', [ ev, mode ]).then(function() {
-			return fs.exec('/etc/init.d/restic-backup', [ 'sync_cron' ]).catch(function(e) {
+			return fs.exec('/etc/init.d/restic-backup', [ 'reload' ]).catch(function(e) {
 				ui.addNotification(null, E('p', [
-					_('Settings were saved, but the crontab could not be updated: '),
+					_('Settings were saved, but the scheduler could not be reloaded: '),
 					E('code', {}, e.message || String(e)), ' ',
-					_('The previous schedule is still in effect.')
+					_('The previous schedule is still in effect. Apply the same change again once that is resolved, or run /etc/init.d/restic-backup reload from the command line.')
 				]), 'warning');
 			});
 		});

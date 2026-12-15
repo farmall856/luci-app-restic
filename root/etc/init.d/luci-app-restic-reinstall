@@ -1,0 +1,167 @@
+#!/bin/sh /etc/rc.common
+# shellcheck shell=dash
+# Reinstall luci-app-restic after a firmware upgrade that removed it.
+#
+# A sysupgrade to a stock image leaves the package (and restic) uninstalled: the new image does
+# not have them. What keeps this script alive across that upgrade is
+# /lib/upgrade/keep.d/luci-app-restic and the lines the uci-defaults install script adds to
+# /etc/sysupgrade.conf (this hook, its /etc/rc.d/S99 link, the package feed URL file and
+# /etc/restic/, which includes the private apk keys directory). base-files' /sbin/sysupgrade
+# reads /etc/sysupgrade.conf and /lib/upgrade/keep.d/* in list_static_conffiles
+# (sbin/sysupgrade:165-171) as part of build_list_of_backup_config_files (:173-179) and restores
+# those files after flashing, so the hook runs at the end of the next boot (START=99, after the
+# network service is up).
+#
+# The feed URL is in /usr/share/luci-app-restic/feed, NOT in /etc/apk/repositories.d, and the
+# signing key is only in the private keys directory /etc/restic/apk-keys (our public key plus
+# copies of the official keys, because apk --keys-dir replaces the system keys directories).
+# Both apk calls therefore pass --repository and --keys-dir explicitly.
+#
+# If both packages are already installed it does nothing. Otherwise it waits for the package
+# feed with backoff, bounded, logs every step to syslog, installs restic and luci-app-restic
+# from the configured feed, and restores the scheduler. It never writes /etc/config/restic or
+# /etc/restic/ credentials: apk treats /etc/config/restic as a conffile and keeps the existing
+# file, and the credentials and state are kept by keep.d and are not this script's to touch
+# (the package's uci-defaults script does regenerate the crontab and state directory).
+# shellcheck disable=SC2034
+# START is read by /etc/rc.common, not by this file.
+START=99
+
+LOG_TAG=luci-app-restic-reinstall
+REINSTALL_MAX_ATTEMPTS=5
+REINSTALL_FIRST_DELAY=5
+REINSTALL_MAX_DELAY=60
+FEED_FILE=${RESTIC_FEED_FILE:-/usr/share/luci-app-restic/feed}
+KEY_DIR=${RESTIC_APK_KEYS_DIR:-/etc/restic/apk-keys}
+FEED_URL=
+# mkdir is atomic; a second instance leaves the work to the one holding the lock instead of
+# running two apk transactions against the same database at once (apk locks its database, and
+# two retrying instances can fail each other's attempts until both give up).
+LOCK_DIR=${RESTIC_REINSTALL_LOCK_DIR:-/tmp/luci-app-restic-reinstall.lock}
+
+log() {
+	logger -t "$LOG_TAG" -p daemon.notice "$*"
+}
+
+refresh_official_keys() {
+	# Refuse a symlink (or a non-directory) before touching anything inside it: the loop below
+	# deletes every key except ours, and following a symlink would delete its target's files.
+	if [ -L "$KEY_DIR" ] || [ ! -d "$KEY_DIR" ]; then
+		log "refusing to refresh keys: $KEY_DIR is a symlink or not a directory"
+		return 1
+	fi
+	# Remove every key in the private dir except our own public key, so a retired official key
+	# does not stay trusted for ever; then copy the current system keys afresh.
+	for old in "$KEY_DIR"/*; do
+		[ -e "$old" ] || [ -L "$old" ] || continue
+		[ "${old##*/}" = "luci-app-restic.pem" ] && continue
+		rm -rf "$old"
+	done
+	# Space-separated directories; each key is copied beside our public key. Never overwrite our
+	# own key with an old global copy left by an earlier 1.4.0 build.
+	# shellcheck disable=SC2086
+	for dir in ${RESTIC_KEY_SOURCE_DIRS:-/etc/apk/keys /lib/apk/keys}; do
+		[ -d "$dir" ] || continue
+		for k in "$dir"/*.pem; do
+			[ -f "$k" ] || continue
+			[ "${k##*/}" = "luci-app-restic.pem" ] && continue
+			cp "$k" "$KEY_DIR/" 2>/dev/null || true
+		done
+	done
+}
+
+wait_for_feed() {
+	if [ ! -r "$FEED_FILE" ]; then
+		log "feed URL file $FEED_FILE is missing; cannot reinstall"
+		return 1
+	fi
+	FEED_URL=$(sed -n '1p' "$FEED_FILE")
+	if [ -z "$FEED_URL" ]; then
+		log "feed URL file $FEED_FILE is empty; cannot reinstall"
+		return 1
+	fi
+	if [ ! -f "$KEY_DIR/luci-app-restic.pem" ]; then
+		log "private signing key $KEY_DIR/luci-app-restic.pem is missing; cannot reinstall"
+		return 1
+	fi
+	if ! refresh_official_keys; then
+		return 1
+	fi
+	attempt=1
+	delay=$REINSTALL_FIRST_DELAY
+	while [ "$attempt" -le "$REINSTALL_MAX_ATTEMPTS" ]; do
+		if apk update --repository "$FEED_URL" --keys-dir "$KEY_DIR" >/dev/null 2>&1; then
+			[ "$attempt" -eq 1 ] || log "package feed reachable after $attempt attempts"
+			return 0
+		fi
+		if [ "$attempt" -eq "$REINSTALL_MAX_ATTEMPTS" ]; then
+			log "package feed still unreachable after $REINSTALL_MAX_ATTEMPTS attempts; giving up (backups stay stopped until the feed can be reached)"
+			return 1
+		fi
+		log "apk update failed (attempt $attempt of $REINSTALL_MAX_ATTEMPTS); retrying in ${delay}s"
+		sleep "$delay"
+		attempt=$((attempt + 1))
+		if [ "$delay" -lt "$REINSTALL_MAX_DELAY" ]; then
+			delay=$((delay * 2))
+			[ "$delay" -le "$REINSTALL_MAX_DELAY" ] || delay=$REINSTALL_MAX_DELAY
+		fi
+	done
+	return 1
+}
+
+restore_scheduler() {
+	if [ ! -x /etc/init.d/restic-backup ]; then
+		log "cannot restore the scheduler: /etc/init.d/restic-backup is missing"
+		return 1
+	fi
+	if /etc/init.d/restic-backup enable >/dev/null 2>&1; then
+		log "scheduler enabled for boot"
+	else
+		log "could not enable the scheduler"
+	fi
+	if /etc/init.d/restic-backup reload >/dev/null 2>&1; then
+		log "scheduler reloaded and started"
+	else
+		log "could not reload the scheduler"
+	fi
+	return 0
+}
+
+packages_present() {
+	apk info -e luci-app-restic >/dev/null 2>&1 && apk info -e restic >/dev/null 2>&1
+}
+
+start() {
+	# Without apk there is no package manager to drive; return at once instead of entering the
+	# retry loop (which would sleep through every attempt calling a missing command).
+	if ! command -v apk >/dev/null 2>&1; then
+		log "apk is not present; nothing to do"
+		return 0
+	fi
+	if packages_present; then
+		log "luci-app-restic and restic present; nothing to do"
+		return 0
+	fi
+	if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+		log "another reinstall is already running; leaving it to do the work"
+		return 0
+	fi
+	trap 'rmdir "$LOCK_DIR" 2>/dev/null' EXIT INT TERM
+	if packages_present; then
+		log "luci-app-restic and restic present; nothing to do"
+		return 0
+	fi
+	log "luci-app-restic or restic is missing after a firmware upgrade; reinstalling from the feed"
+	if ! wait_for_feed; then
+		return 1
+	fi
+	if apk add --repository "$FEED_URL" --keys-dir "$KEY_DIR" restic luci-app-restic >/dev/null 2>&1; then
+		log "installed restic and luci-app-restic from the feed"
+	else
+		log "apk add restic luci-app-restic failed"
+		return 1
+	fi
+	restore_scheduler
+	log "reinstall finished; /etc/config/restic and /etc/restic credentials were left untouched (the crontab and state directory under /etc/restic were regenerated)"
+	return 0
+}

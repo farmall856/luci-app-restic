@@ -1,0 +1,17 @@
+# Files this package needs kept across a sysupgrade, including one that removes the package
+# itself (the stock image does not carry it):
+#   /etc/restic/                                credentials, state, scheduler crontab, private apk keys dir
+#   /usr/share/luci-app-restic/feed              the package feed URL (outside repositories.d so owut never sends it)
+#   /etc/init.d/luci-app-restic-reinstall        the first-boot hook that does the reinstall
+#   /etc/rc.d/S99luci-app-restic-reinstall       its boot link, so rcS runs it
+# /etc/config/restic is a package conffile and is kept without being listed here. The uci-defaults
+# install script also adds these four paths to /etc/sysupgrade.conf once, so they survive a
+# second upgrade after the package's own keep.d has gone; uninstall removes those lines.
+#
+# Read by base-files' /sbin/sysupgrade: list_static_conffiles() reads
+# /etc/sysupgrade.conf and /lib/upgrade/keep.d/* (sbin/sysupgrade:165-171) and
+# build_list_of_backup_config_files() includes that list in the backup (:173-179).
+/etc/restic/
+/usr/share/luci-app-restic/feed
+/etc/init.d/luci-app-restic-reinstall
+/etc/rc.d/S99luci-app-restic-reinstall

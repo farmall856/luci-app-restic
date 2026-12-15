@@ -20,6 +20,7 @@ var callLog    = rpc.declare({ object: 'luci.restic', method: 'log',
                                params: [ 'job', 'lines' ] });
 var callRun    = rpc.declare({ object: 'luci.restic', method: 'run',    params: [ 'job' ] });
 var callCheck  = rpc.declare({ object: 'luci.restic', method: 'check' });
+var callInit   = rpc.declare({ object: 'luci.restic', method: 'init' });
 var callUnlock = rpc.declare({ object: 'luci.restic', method: 'unlock' });
 
 function fmtTime(epoch) {
@@ -199,11 +200,65 @@ return view.extend({
 							ui.addNotification(null, E('p', _('Unlock requested.')), 'info');
 						});
 					})
-				}, _('Remove stale locks'))
+				}, _('Remove stale locks')),
+
+				/* Creating the repository is a separate, explicit action and the only one that
+				 * writes to a path restic could not open. A backup or check run deliberately
+				 * never does this: "repository does not exist" is also what an unmounted disk
+				 * or an unreachable share looks like, so a run that initialised one would
+				 * report a successful backup of nothing at all. */
+				E('h3', { 'style': 'margin-top:1.5em' }, _('Create the repository')),
+				E('p', {}, _('Run this once, after checking that the repository path is the disk or bucket you mean. A backup or check never creates a repository on its own, because "no repository here" is also what an unmounted disk looks like -- initialising there would report a successful backup of nothing. On a repository that already exists this changes nothing.')),
+				E('button', {
+					'class': 'btn cbi-button-action',
+					'disabled': anyRunning ? 'disabled' : null,
+					'click': ui.createHandlerFn(self, function() {
+						ui.showModal(_('Create the repository?'), [
+							E('p', {}, _('This writes a new restic repository at the configured repository path, if there is not one there already. It does not delete anything.')),
+							E('div', { 'class': 'right' }, [
+								E('button', {
+									'class': 'btn',
+									'click': ui.hideModal
+								}, _('Cancel')),
+								' ',
+								E('button', {
+									'class': 'btn cbi-button-action important',
+									'click': ui.createHandlerFn(self, function() {
+										ui.hideModal();
+										return callInit().then(function() {
+											ui.addNotification(null, E('p', _('Repository initialisation started.')), 'info');
+										});
+									})
+								}, _('Initialise'))
+							])
+						]);
+					})
+				}, _('Initialise repository'))
 			]));
 
+			/* The feed is not added to the system repository list (owut would send it to the
+			 * ASU server, which rejects custom repositories) and the signing key is only in the
+			 * private keys dir. The helper refreshes the official key copies before updating,
+			 * so the user runs one command without remembering --repository/--keys-dir. */
+			rows.push(E('div', { 'class': 'cbi-section' }, [
+				E('h3', {}, _('Updating this package')),
+				E('p', {}, _('To refresh the key copies and update luci-app-restic and restic from the signed feed without trusting the signing key globally, run this on the router:')),
+				E('pre', {
+					'style': 'white-space:pre-wrap;overflow-wrap:anywhere;background:#1e1e1e;color:#ddd;padding:1em'
+				}, 'luci-app-restic-feed update')
+			]));
+
+			/* This package's version comes from the installed package (the rpcd backend reads
+			 * it with apk at run time), then restic's own version:
+			 * "luci-app-restic 1.3.3 · restic 0.17.3 compiled with ...". Either part is left
+			 * out when it is unknown. */
+			var versions = [];
+			if (st.package_version)
+				versions.push('luci-app-restic ' + st.package_version);
+			if (st.version)
+				versions.push(st.version);
 			rows.push(E('div', { 'style': 'color:#888;margin-top:1em' },
-				st.version || ''));
+				versions.join(' · ')));
 
 			return rows;
 		}

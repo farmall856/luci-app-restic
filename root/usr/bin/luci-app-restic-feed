@@ -1,0 +1,196 @@
+#!/bin/sh
+# Manage the files luci-app-restic keeps across a sysupgrade, its private apk keys dir and
+# its feed update command.
+#
+# The package's feed is NOT in /etc/apk/repositories.d: owut sends every repository file there
+# to the ASU server, which rejects custom repositories. The feed URL lives in the package file
+# /usr/share/luci-app-restic/feed instead, and the signing key lives only in the private keys
+# directory /etc/restic/apk-keys (our public key plus copies of the official keys, because
+# apk --keys-dir replaces the system keys directories rather than adding to them).
+#
+# Subcommands:
+#   add           add our keep paths to /etc/sysupgrade.conf in a marked block, once each
+#   refresh-keys  replace the official key copies in the private keys dir from the system
+#                 key dirs (deleting any retired key except our public key), then copy them
+#   update        refresh the keys and run apk add -u for luci-app-restic and restic from the
+#                 feed URL file, passing the private keys dir explicitly
+#   remove        take our marked block out of /etc/sysupgrade.conf and delete the non-package
+#                 files the install created (private keys dir, legacy feed list/global key,
+#                 feed URL file and reinstall hook boot links) while leaving
+#                 /etc/config/restic and the rest of /etc/restic/ alone
+#
+# LUCI_APP_RESTIC_ROOT overrides the filesystem root for tests; on a router it is unset.
+set -eu
+
+ROOT=${LUCI_APP_RESTIC_ROOT:-}
+if [ -n "$ROOT" ] && [ "$ROOT" != / ]; then
+	ROOT=${ROOT%/}
+else
+	ROOT=
+fi
+
+SYSUPGRADE_CONF=$ROOT/etc/sysupgrade.conf
+FEED_FILE=$ROOT/usr/share/luci-app-restic/feed
+KEY_DIR=$ROOT/etc/restic/apk-keys
+BEGIN_MARK='# BEGIN luci-app-restic'
+END_MARK='# END luci-app-restic'
+
+strip_our_block() { # infile outfile
+	rc=0
+	awk -v b="$BEGIN_MARK" -v e="$END_MARK" '
+		$0 == b {
+			if (inblock) bad = 1
+			inblock = 1
+			next
+		}
+		$0 == e {
+			if (!inblock) bad = 1
+			inblock = 0
+			next
+		}
+		!inblock { print }
+		END { if (inblock || bad) exit 1 }
+	' "$1" > "$2" || rc=$?
+	if [ "$rc" != 0 ]; then
+		rm -f "$2"
+		echo "luci-app-restic-feed: malformed sysupgrade.conf block in $1; leaving it unchanged" >&2
+		return 1
+	fi
+}
+
+add_keep_lines() {
+	[ -f "$SYSUPGRADE_CONF" ] || : > "$SYSUPGRADE_CONF"
+	clean=$SYSUPGRADE_CONF.clean.$$
+	adds=$SYSUPGRADE_CONF.add.$$
+	# Drop any previous copy of our marked block, preserving every other line (including an
+	# administrator's own /etc/restic/ or other paths).
+	strip_our_block "$SYSUPGRADE_CONF" "$clean" || {
+		rm -f "$clean" "$adds"
+		return 1
+	}
+	: > "$adds"
+	for p in \
+		/etc/restic/ \
+		/etc/init.d/luci-app-restic-reinstall \
+		/etc/rc.d/S99luci-app-restic-reinstall \
+		/usr/share/luci-app-restic/feed
+	do
+		# If the administrator already listed this path, leave their line alone and do not
+		# add a duplicate in our block; uninstalling will then keep their line.
+		grep -qxF "$p" "$clean" && continue
+		printf '%s\n' "$p" >> "$adds"
+	done
+	if [ -s "$adds" ]; then
+		{
+			printf '%s\n' "$BEGIN_MARK"
+			cat "$adds"
+			printf '%s\n' "$END_MARK"
+		} >> "$clean"
+	fi
+	cat "$clean" > "$SYSUPGRADE_CONF"
+	rm -f "$clean" "$adds"
+}
+
+remove_keep_lines() {
+	[ -f "$SYSUPGRADE_CONF" ] || return 0
+	tmp=$SYSUPGRADE_CONF.tmp.$$
+	strip_our_block "$SYSUPGRADE_CONF" "$tmp" || {
+		rm -f "$tmp"
+		return 1
+	}
+	cat "$tmp" > "$SYSUPGRADE_CONF"
+	rm -f "$tmp"
+}
+
+refresh_keys() {
+	# Refuse a symlink (or a non-directory) before touching anything inside it: the refresh loop
+	# below deletes every key except ours, and following a symlink would delete its target's files
+	# (for example /etc/apk/keys or /).
+	if [ -L "$KEY_DIR" ] || [ ! -d "$KEY_DIR" ]; then
+		echo "luci-app-restic-feed: refusing to refresh keys: $KEY_DIR is a symlink or not a directory" >&2
+		return 1
+	fi
+	chmod 755 "$KEY_DIR" 2>/dev/null || true
+	# Remove every key in the private dir except our own public key, so a retired official key
+	# does not stay trusted for ever. Then copy the current system keys afresh.
+	for old in "$KEY_DIR"/*; do
+		[ -e "$old" ] || [ -L "$old" ] || continue
+		[ "${old##*/}" = "luci-app-restic.pem" ] && continue
+		rm -rf "$old"
+	done
+	for dir in "$ROOT/etc/apk/keys" "$ROOT/lib/apk/keys"; do
+		[ -d "$dir" ] || continue
+		for k in "$dir"/*.pem; do
+			[ -f "$k" ] || continue
+			# Our key lives in the private dir; never copy a stale global copy over it.
+			[ "${k##*/}" = "luci-app-restic.pem" ] && continue
+			cp "$k" "$KEY_DIR/"
+			chmod 644 "$KEY_DIR/${k##*/}" 2>/dev/null || true
+		done
+	done
+	if [ -f "$KEY_DIR/luci-app-restic.pem" ]; then
+		chmod 644 "$KEY_DIR/luci-app-restic.pem" 2>/dev/null || true
+	fi
+}
+
+feed_url() {
+	[ -r "$FEED_FILE" ] || return 1
+	url=$(sed -n '1p' "$FEED_FILE")
+	[ -n "$url" ] || return 1
+	printf '%s\n' "$url"
+}
+
+update_packages() {
+	if ! refresh_keys; then
+		return 1
+	fi
+	if [ ! -f "$KEY_DIR/luci-app-restic.pem" ]; then
+		echo "luci-app-restic-feed: private signing key $KEY_DIR/luci-app-restic.pem is missing" >&2
+		return 1
+	fi
+	url=$(feed_url) || {
+		echo "luci-app-restic-feed: feed URL file $FEED_FILE is missing or empty" >&2
+		return 1
+	}
+	apk --keys-dir "$KEY_DIR" --repository "$url" add -u luci-app-restic restic
+}
+
+remove_install_files() {
+	rc=0
+	remove_keep_lines || rc=1
+	# The private keys dir holds our key and copies of the official keys; both are ours — but
+	# never rm -rf a symlink or non-directory, which would delete inside its target instead.
+	if [ -L "$KEY_DIR" ] || [ ! -d "$KEY_DIR" ]; then
+		echo "luci-app-restic-feed: not removing $KEY_DIR: it is a symlink or not a directory" >&2
+	else
+		rm -rf "$KEY_DIR"
+	fi
+	# Earlier 1.4.0 builds put the feed list in repositories.d and the key in /etc/apk/keys.
+	rm -f "$ROOT/etc/apk/keys/luci-app-restic.pem"
+	rm -f "$ROOT/etc/apk/repositories.d/luci-app-restic.list" \
+		"$ROOT/etc/apk/repositories.d/luci-app-restic.list.apk-new"
+	rm -f "$FEED_FILE"
+	rmdir "$ROOT/usr/share/luci-app-restic" 2>/dev/null || true
+	rm -f "$ROOT"/etc/rc.d/S??luci-app-restic-reinstall \
+		"$ROOT"/etc/rc.d/K??luci-app-restic-reinstall
+	return "$rc"
+}
+
+case "${1:-}" in
+	add)
+		add_keep_lines
+		;;
+	refresh-keys)
+		refresh_keys
+		;;
+	update)
+		update_packages
+		;;
+	remove)
+		remove_install_files
+		;;
+	*)
+		echo "usage: $0 add|refresh-keys|update|remove" >&2
+		exit 2
+		;;
+esac

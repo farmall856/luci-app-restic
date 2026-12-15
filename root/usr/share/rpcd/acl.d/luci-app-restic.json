@@ -19,8 +19,11 @@
 			"uci": [ "restic" ]
 		},
 		"write": {
+			"file": {
+				"/etc/init.d/restic-backup": [ "list", "exec" ]
+			},
 			"ubus": {
-				"luci.restic": [ "run", "check", "unlock" ]
+				"luci.restic": [ "run", "check", "init", "unlock" ]
 			},
 			"uci": [ "restic" ]
 		}

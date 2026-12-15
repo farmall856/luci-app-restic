@@ -1,4 +1,7 @@
 #!/bin/sh /etc/rc.common
+# shellcheck shell=dash
+# The interpreter is BusyBox ash, not bare POSIX sh: `local` is supported there and used below,
+# and dash is the dialect shellcheck checks without flagging it (SC3043).
 # Runs this package's OWN crond over its OWN crontab directory.
 #
 # THE SYSTEM CRONTAB IS NEVER TOUCHED. /etc/crontabs/root is a single shared file that
@@ -24,6 +27,8 @@
 # actual process, so start, stop and status describe a daemon rather than describing whether
 # some lines are present in a file somebody else owns.
 
+# shellcheck disable=SC2034
+# START, STOP, USE_PROCD and EXTRA_COMMANDS are read by /etc/rc.common, not by this file.
 START=95
 STOP=10
 USE_PROCD=1
@@ -53,7 +58,11 @@ sync_cron() {
 	# a schedule is still not something to leave world-readable on a router.
 	chmod 0755 "$CRONDIR"
 
-	{
+	# Written beside the real file and renamed over it. crond rescans this directory every
+	# minute, so the file it reads must never be a half-written one -- and a write that fails
+	# (a full overlay is the usual reason) would otherwise leave an empty but syntactically
+	# valid crontab behind, with the header comments still in it, and no schedule at all.
+	if {
 		echo "# Generated from /etc/config/restic by /etc/init.d/restic-backup."
 		echo "# Do not edit by hand -- this file is rewritten on every reload."
 		echo "# This is luci-app-restic's OWN crontab. The system crontab at"
@@ -65,9 +74,13 @@ sync_cron() {
 		if [ "$cen" = 1 ] && [ -n "$cschedule" ]; then
 			echo "$cschedule /usr/sbin/restic-job check >/dev/null 2>&1"
 		fi
-	} > "$CRONTAB"
-	chmod 0600 "$CRONTAB"
-	echo "wrote $CRONTAB"
+	} > "$CRONTAB.new" && chmod 0600 "$CRONTAB.new" && mv "$CRONTAB.new" "$CRONTAB"; then
+		echo "wrote $CRONTAB"
+		return 0
+	fi
+	rm -f "$CRONTAB.new" 2>/dev/null
+	echo "failed to write $CRONTAB -- the previous schedule is unchanged" >&2
+	return 1
 }
 
 start_service() {
@@ -107,8 +120,20 @@ reload_service() {
 	config_load restic
 	config_get_bool enabled globals enabled 0
 	if [ "$enabled" = 1 ]; then
+		# ENABLE, NOT JUST START. `start` runs crond for this boot only; `enable` creates
+		# /etc/rc.d/S95restic-backup, which is what brings the scheduler back after a reboot.
+		# This reload is what a Settings Save & Apply runs, and turning Enabled on there was
+		# the one path that never enabled: the install paths only call enable when the flag is
+		# already 1, and the shipped config has it at 0. So backups ran until the first reboot
+		# and none after it. `enable` is idempotent (ln -sf). It is rc.common's shell function,
+		# which the linter mistakes for dash's builtin of the same name (SC3044, silenced).
+		# shellcheck disable=SC3044
+		enable
 		running || start
 	else
+		# Turning it off removes the boot link as well as stopping crond, so "off" stays off
+		# across a reboot.
+		disable
 		stop
 	fi
 }

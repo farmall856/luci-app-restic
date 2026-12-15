@@ -1,0 +1,28 @@
+# Run the test suite (tests/run.sh) on every push and pull request.
+# Read-only token, no persisted credentials, actions pinned by commit SHA.
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install restic and shellcheck
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq restic shellcheck
+
+      - name: Run the tests
+        run: ./tests/run.sh

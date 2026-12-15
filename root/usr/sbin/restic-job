@@ -13,7 +13,20 @@
 #
 # POSIX sh only. This targets BusyBox ash on OpenWrt: no arrays, no `local -n`, no
 # `trap ... ERR`, no `set -o pipefail`, and no `install` applet.
+#
+# shellcheck disable=SC2154,SC2329
+# SC2154: config_get assigns into the variable its first argument names (through the rj_*
+# wrappers below), so values like $tag and $jen are set without an assignment shellcheck can see.
+# SC2329: on_exit is called by the EXIT trap and append_path/append_exclude are callbacks passed
+# to config_list_foreach, so none of them has a literal call site to find.
 set -eu
+
+# Everything this script creates is root's business only. The state files carry restic's own
+# error text, which includes the repository string -- and a repository URL may carry backend
+# credentials (`rest:https://user:pass@host/`, an sftp user). The logs carry the same text. On a
+# router the UCI config is world-readable and names these paths, so 0644 here would hand any
+# local account the backend credentials of a failed run.
+umask 077
 
 # OpenWrt's /lib/functions.sh is not `set -u` clean, and patching around that one variable
 # at a time is a losing game. Three attempts, each of which looked like the fix:
@@ -40,13 +53,12 @@ set -eu
 # The source itself is the first place it bites (functions.sh:546), so it gets the same
 # treatment as every later call.
 set +u
+# shellcheck source=/dev/null
 . /lib/functions.sh
 set -u
 
 rj_load()         { set +u; config_load         "$@"; set -u; }
 rj_get()          { set +u; config_get          "$@"; set -u; }
-rj_get_bool()     { set +u; config_get_bool     "$@"; set -u; }
-rj_foreach()      { set +u; config_foreach      "$@"; set -u; }
 rj_list_foreach() { set +u; config_list_foreach "$@"; set -u; }
 
 # The last result of each job, one JSON file per job, read by the LuCI page. It is kept on
@@ -59,7 +71,7 @@ STATE_DIR=$(uci -q get restic.globals.state_dir 2>/dev/null || echo /etc/restic/
 LOG_DIR=/var/log/restic
 CONF=restic
 
-mkdir -p "$STATE_DIR" "$LOG_DIR"
+# The directories are created after the EXIT trap is armed -- see below.
 
 # ---- helpers ---------------------------------------------------------------------------
 
@@ -73,17 +85,40 @@ json_escape() {
 # Written to a temp file and renamed, because the LuCI page polls this path every few
 # seconds. A half-written file read mid-write is invalid JSON, and the page would render an
 # error for a job that is running perfectly.
+#
+# THE TEMP NAME CARRIES $$. A single fixed "$NAME.json.tmp" is shared by concurrent runs of the
+# same job -- a cron run and "Run now" launched from the page, which the page cannot always
+# prevent because it learns about a run from a poll. Two runs then both hold the same path open:
+# if A renames it into place while B still has the descriptor, B's writes land in the published
+# state.json and mix with A's bytes, and an invalid JSON file breaks the whole jobs array in the
+# UI, not just that one row. A per-process name makes each rename publish a complete file.
 write_state() {
-	_n=$1 _a=$2 _s=$3 _m=$4 _st=${5:-0} _fi=${6:-0}
-	cat > "$STATE_DIR/$_n.json.tmp" <<EOF
+	_n=$1 _a=$2 _s=$3 _m=$4 _st=${5:-0} _fi=${6:-0} _tmp="$STATE_DIR/$_n.json.$$.tmp"
+	cat > "$_tmp" <<EOF
 {"job":"$(json_escape "$_n")","action":"$(json_escape "$_a")","status":"$(json_escape "$_s")","message":"$(json_escape "$_m")","started":$_st,"finished":$_fi}
 EOF
-	mv "$STATE_DIR/$_n.json.tmp" "$STATE_DIR/$_n.json"
+	mv "$_tmp" "$STATE_DIR/$_n.json"
 }
 
 log() {
 	echo "$(date -Is) $*" >> "$LOGFILE"
 	logger -t restic-job -p daemon.info "$*"
+}
+
+# The UI tells people to keep the password and credentials files 0600 and nothing has ever
+# checked. A 0644 password file is used happily, and /etc/config/restic is world-readable, so any
+# local account knows where to look. Warn rather than refuse: a backup made with a loose password
+# file is still better than no backup. The warning goes to the log and into the job's Detail
+# column on the next successful run, because a warning nobody reads is the failure mode this
+# whole script is built around.
+PERM_WARN=""
+check_secret_permissions() {
+	_mode=$(stat -c %a "$1" 2>/dev/null || echo '')
+	case $_mode in
+		''|600|400) return 0 ;;
+	esac
+	PERM_WARN="${PERM_WARN:+$PERM_WARN; }$1 is mode $_mode, not 600"
+	log "WARNING: $1 is readable by more than root (mode $_mode)"
 }
 
 # Called on every terminal path, success or failure. BusyBox ash has no ERR trap, so each
@@ -92,6 +127,10 @@ log() {
 # one that was never scheduled.
 finish() {
 	_status=$1 _msg=$2
+	# The loose-credential warning rides on EVERY result, failure included. It used to be
+	# appended to the success messages only, so a run that failed for another reason kept its
+	# failure and the Detail column never mentioned the 0644 password file -- only the log did.
+	[ -z "${PERM_WARN:-}" ] || _msg="$_msg -- WARNING: $PERM_WARN"
 	_now=$(date +%s)
 	REPORTED=1
 	write_state "$NAME" "$ACTION" "$_status" "$_msg" "$STARTED" "$_now"
@@ -99,7 +138,15 @@ finish() {
 	if [ -n "${NOTIFY:-}" ]; then
 		# The hook must never fail the job it reports on. A backup that succeeded must not
 		# be recorded as failed because the thing watching it was unreachable.
-		"$NOTIFY" "$ACTION" "$_status" "$_msg" >/dev/null 2>&1 || \
+		#
+		# Run through `sh -c` so the hook may be a command line and not only a path. The
+		# obvious configuration is `/usr/bin/curl -fsS -d … https://ntfy.sh/topic`, and
+		# executing a single word of it fails with "not found" -- silently, because the only
+		# trace is a log line nobody is watching. The three arguments are passed as
+		# $1/$2/$3 rather than spliced into the command text, so a message containing
+		# quotes or semicolons cannot become shell syntax.
+		sh -c "$NOTIFY \"\$1\" \"\$2\" \"\$3\"" restic-notify \
+			"$ACTION" "$_status" "$_msg" >/dev/null 2>&1 || \
 			log "notify_command '$NOTIFY' failed (the job result above still stands)"
 	fi
 	[ "$_status" = ok ] || exit 1
@@ -127,15 +174,6 @@ NAME=${2:-}
 LOGFILE="$LOG_DIR/$NAME.log"
 STARTED=$(date +%s)
 
-# Truncate a log that has grown past 256 KB before appending. Routers have small writable
-# filesystems, and an append-only log on a daily job is a slow-motion disk-full.
-if [ -f "$LOGFILE" ] && [ "$(wc -c < "$LOGFILE")" -gt 262144 ]; then
-	tail -c 65536 "$LOGFILE" > "$LOGFILE.trim" && mv "$LOGFILE.trim" "$LOGFILE"
-	echo "$(date -Is) --- log truncated ---" >> "$LOGFILE"
-fi
-
-write_state "$NAME" "$ACTION" running "started" "$STARTED" 0
-
 # From here on, ANY exit that is not finish()'s is reported rather than silent.
 #
 # This exists because of a real failure: sourcing /lib/functions.sh under `set -u` aborted
@@ -158,13 +196,48 @@ on_exit() {
 	_rc=$?
 	[ "$REPORTED" = 1 ] && return 0
 	[ "$_rc" = 0 ] && return 0
-	write_state "$NAME" "$ACTION" fail "aborted with exit $_rc before completing -- see $LOGFILE" "$STARTED" "$(date +%s)"
-	logger -t restic-job -p daemon.err "$NAME/$ACTION aborted with exit $_rc"
+	# Each step is guarded. The reason the trap exists is that a failure here is otherwise
+	# invisible, so a state write that itself fails (the state directory is on the mount that
+	# went away, the overlay is full) must not stop the syslog line and the notify hook.
+	write_state "$NAME" "$ACTION" fail "aborted with exit $_rc before completing -- see $LOGFILE" \
+		"$STARTED" "$(date +%s)" 2>/dev/null || true
+	logger -t restic-job -p daemon.err "$NAME/$ACTION aborted with exit $_rc" 2>/dev/null || true
 	if [ -n "${NOTIFY:-}" ]; then
-		"$NOTIFY" "$ACTION" fail "job aborted with exit $_rc before completing" >/dev/null 2>&1 || true
+		# Same sh -c form as finish(): the hook may be a command line, and the arguments
+		# are passed as $1/$2/$3 so they cannot become shell syntax.
+		sh -c "$NOTIFY \"\$1\" \"\$2\" \"\$3\"" restic-notify \
+			"$ACTION" fail "job aborted with exit $_rc before completing" >/dev/null 2>&1 || true
 	fi
 }
 trap on_exit EXIT
+
+# ---- directories and the running record, now that a failure here is reported ---------------
+#
+# This used to happen BEFORE the trap was armed, which put a second silent window in front of
+# the one the trap was added to close: a full overlay or a state directory on an unmounted
+# path made `mkdir` or the log truncation abort the script with no state file, no log line and
+# no notify, while the Overview kept showing the previous run's "ok". `mkdir -p` on a mount
+# point whose filesystem is not mounted also succeeds -- it creates the directory on the
+# overlay -- so the state then lands somewhere that is lost at the next reboot.
+mkdir -p "$STATE_DIR" "$LOG_DIR"
+# umask covers anything created from now on; these chmods also fix a directory that already
+# exists from an earlier version or from the uci-defaults migration.
+chmod 700 "$STATE_DIR" "$LOG_DIR" 2>/dev/null || true
+
+write_state "$NAME" "$ACTION" running "started" "$STARTED" 0
+
+# Truncate a log that has grown past 256 KB before appending. Routers have small writable
+# filesystems, and an append-only log on a daily job is a slow-motion disk-full.
+if [ -f "$LOGFILE" ] && [ "$(wc -c < "$LOGFILE")" -gt 262144 ]; then
+	tail -c 65536 "$LOGFILE" > "$LOGFILE.trim" && mv "$LOGFILE.trim" "$LOGFILE"
+	echo "$(date -Is) --- log truncated ---" >> "$LOGFILE"
+fi
+# A log that already exists keeps the mode it was created with: appending does not change a
+# file's mode, and an older version created it 0644. Tighten it on the way in -- restic's error
+# text in the log names the repository.
+if [ -f "$LOGFILE" ]; then
+	chmod 600 "$LOGFILE" 2>/dev/null || true
+fi
 
 # ---- load configuration, now that a failure here can be reported --------------------------
 rj_load "$CONF"
@@ -179,6 +252,10 @@ rj_get NOTIFY    globals notify_command ''
 [ "$ENABLED" = 1 ] || finish fail "restic is disabled in /etc/config/restic (globals.enabled=0)"
 [ -n "$REPO" ]     || finish fail "no repository configured"
 [ -r "$PWFILE" ]   || finish fail "password file $PWFILE is missing or unreadable"
+check_secret_permissions "$PWFILE"
+if [ -r "$ENVFILE" ]; then
+	check_secret_permissions "$ENVFILE"
+fi
 
 RESTIC_REPOSITORY=$REPO
 RESTIC_PASSWORD_FILE=$PWFILE
@@ -187,6 +264,12 @@ export RESTIC_REPOSITORY RESTIC_PASSWORD_FILE
 # Backend credentials. Absent is not fatal: a local or sftp repository needs none, and
 # failing here would make the app refuse the simplest possible setup.
 if [ -r "$ENVFILE" ]; then
+	# `.` with a syntax error leaves the shell, so a typo in this file used to end the job
+	# with "aborted with exit 2" and nothing about the file. Check it first and say what is
+	# actually wrong, which is the difference between a five-second fix and a hunt.
+	if ! sh -n "$ENVFILE" 2>/dev/null; then
+		finish fail "credentials file $ENVFILE has a shell syntax error -- fix it or empty it"
+	fi
 	# `set -a` is load-bearing. Without it these become shell variables rather than
 	# environment variables and restic runs with no credentials at all -- which the S3
 	# backend reports as a permissions error, sending you to the wrong problem.
@@ -197,7 +280,9 @@ if [ -r "$ENVFILE" ]; then
 fi
 
 if [ -n "$CACHE" ]; then
-	mkdir -p "$CACHE" && chmod 700 "$CACHE" || finish fail "cannot create cache dir $CACHE"
+	if ! mkdir -p "$CACHE" || ! chmod 700 "$CACHE"; then
+		finish fail "cannot create cache dir $CACHE"
+	fi
 	RESTIC_CACHE_DIR=$CACHE
 	export RESTIC_CACHE_DIR
 fi
@@ -205,22 +290,30 @@ fi
 # ---- repository presence ------------------------------------------------------------------
 #
 # restic exit 10 is specifically "repository does not exist". A wrong password is 12 and
-# anything else is some other fault. Only 10 may be answered by creating a repository:
-# initialising on any other error risks writing a SECOND repo alongside the real one, which
-# then appears to work while the history it was meant to protect sits unreferenced.
+# anything else is some other fault.
+#
+# A BACKUP OR CHECK NEVER CREATES A REPOSITORY. It is tempting to answer exit 10 with `restic
+# init` -- and the first version of this file did -- but "does not exist" is also what an
+# unmounted mount point looks like: `restic cat config` exits 10 for a directory that exists and
+# is empty, which is exactly what is left behind when a USB disk dies or a NAS share is not
+# mounted yet. Initialising there writes a BRAND NEW repository at the wrong place, uploads into
+# it, exits 0, and the job is recorded as a successful backup while the history it was meant to
+# protect is never touched again. A check run is worse: it initialises an empty repository and
+# then reports that the integrity check passed.
+#
+# So only the explicit `restic-job init` action creates anything (below, and reachable from the
+# UI). Everything else fails with a message that names the repository and says what to do.
 repo_state() {
 	_rc=0
 	REPO_ERR=$(restic cat config 2>&1 >/dev/null) || _rc=$?
 	return "$_rc"
 }
 
-ensure_repo() {
+require_repo() {
 	_rc=0; repo_state || _rc=$?
 	case $_rc in
 		0)  return 0 ;;
-		10) log "repository does not exist, initialising"
-		    restic init >> "$LOGFILE" 2>&1 || finish fail "restic init failed -- see $LOGFILE"
-		    return 0 ;;
+		10) finish fail "repository not found at $REPO -- is it mounted? Initialise it once with: restic-job init" ;;
 		12) finish fail "wrong repository password ($PWFILE) -- restic exit 12" ;;
 		*)  finish fail "cannot open repository (restic exit $_rc): $REPO_ERR" ;;
 	esac
@@ -228,9 +321,18 @@ ensure_repo() {
 
 # ---- actions ------------------------------------------------------------------------------
 
+# The one place a repository is created. `restic-job init` is idempotent: an existing repository
+# is reported as such and nothing is written.
 do_init() {
-	ensure_repo
-	finish ok "repository is present and the password opens it"
+	_rc=0; repo_state || _rc=$?
+	case $_rc in
+		0)  finish ok "repository already exists at $REPO, and the password opens it" ;;
+		10) log "repository does not exist at $REPO, initialising"
+		    restic init >> "$LOGFILE" 2>&1 || finish fail "restic init failed -- see $LOGFILE"
+		    finish ok "repository created at $REPO" ;;
+		12) finish fail "wrong repository password ($PWFILE) -- restic exit 12" ;;
+		*)  finish fail "cannot open repository (restic exit $_rc): $REPO_ERR" ;;
+	esac
 }
 
 do_unlock() {
@@ -252,6 +354,16 @@ do_backup() {
 	rj_get km      "$NAME" keep_monthly ''
 	rj_get ky      "$NAME" keep_yearly ''
 	rj_get kl      "$NAME" keep_last ''
+	# A zero is not "keep none". restic treats a zero in a keep-* flag as unspecified, and when
+	# it is the only one given it exits 1 with "no policy was specified, no snapshots will be
+	# removed" -- which would record a perfectly good backup as a failed run. The UI's integer
+	# field allows a 0, so normalise it here: 0 means what empty means, "this class does not
+	# apply", which is also what keeps the all-empty case out of `restic forget` entirely.
+	case $kd in 0) kd= ;; esac
+	case $kw in 0) kw= ;; esac
+	case $km in 0) km= ;; esac
+	case $ky in 0) ky= ;; esac
+	case $kl in 0) kl= ;; esac
 	rj_get precmd  "$NAME" pre_command ''
 	rj_list_foreach "$NAME" path    append_path
 	rj_list_foreach "$NAME" exclude append_exclude
@@ -259,7 +371,7 @@ do_backup() {
 	[ "$jen" = 1 ]   || finish fail "job '$NAME' is disabled"
 	[ -n "$PATHS" ]  || finish fail "job '$NAME' has no paths configured -- nothing to back up"
 
-	ensure_repo
+	require_repo
 
 	# pre_command runs before the backup and its FAILURE ABORTS THE JOB. That is deliberate
 	# and is the opposite of notify_command's contract.
@@ -294,7 +406,16 @@ do_backup() {
 	# Retention. Skipped entirely when no keep-* is set: `restic forget` with no policy
 	# would remove every snapshot, so an unconfigured field must mean "do nothing" and
 	# never "keep none".
-	set -- forget --prune
+	#
+	# SCOPED TO THIS JOB'S TAG. restic forget without a filter applies to the whole
+	# repository, and it groups snapshots by (host, path list) -- NOT by tag. Two jobs that
+	# back up the same directory with different retention (say a daily and a monthly) share
+	# one group, so the job that ran last would prune the other's snapshots down to its own
+	# policy. Verified: with two jobs on the same path, `--keep-last 1` for one removed two
+	# snapshots belonging to the other. `--tag "$tag"` limits forget to what this job made.
+	# The cost: changing a job's tag stops its retention from covering the snapshots made
+	# under the old tag. That fails safe -- they accumulate instead of being deleted.
+	set -- forget --prune --tag "$tag"
 	_any=0
 	[ -n "$kd" ] && { set -- "$@" --keep-daily   "$kd"; _any=1; }
 	[ -n "$kw" ] && { set -- "$@" --keep-weekly  "$kw"; _any=1; }
@@ -317,7 +438,7 @@ do_check() {
 	rj_get subset integrity read_data_subset ''
 	[ "$cen" = 1 ] || finish fail "integrity check is disabled"
 
-	ensure_repo
+	require_repo
 	set -- check
 	[ -n "$subset" ] && set -- "$@" --read-data-subset="$subset"
 	log "restic $*"

@@ -14,14 +14,54 @@ rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null
 # package shipped with, rather than a config file describing a backup that never runs.
 [ -x /etc/init.d/restic-backup ] && /etc/init.d/restic-backup sync_cron >/dev/null 2>&1
 
+# WRITING THE CRONTAB IS NOT THE SAME AS RUNNING IT. The schedule lives in this package's own
+# crontab directory and is read by its own crond, which is a procd service. Nothing else starts
+# that service: it is not in /etc/rc.d on a fresh install, so without the two lines below the
+# package installs into a state where the schedule is written, the UI shows it, and no backup
+# ever runs. Only do it when the administrator has enabled the app -- an upgrade must not start
+# a scheduler that was deliberately turned off.
+if [ "$(uci -q get restic.globals.enabled 2>/dev/null || echo 0)" = 1 ]; then
+	/etc/init.d/restic-backup enable
+	# The init script's reload rewrites the crontab and starts the daemon.
+	/etc/init.d/restic-backup reload
+fi
+
+# Put the post-upgrade reinstall hook in the boot sequence once, so its /etc/rc.d/S99 link
+# exists for keep.d to keep across a sysupgrade (it does nothing while the packages are
+# installed; see /etc/init.d/luci-app-restic-reinstall).
+[ -x /etc/init.d/luci-app-restic-reinstall ] && /etc/init.d/luci-app-restic-reinstall enable
+
+# The signed feed is NOT configured in /etc/apk/repositories.d: owut sends every repository file
+# there to the ASU server, which rejects custom repositories. The feed URL is the package file
+# /usr/share/luci-app-restic/feed and is passed explicitly with `apk add --repository <url> ...`.
+# Remove a list left by an earlier 1.4.0 build so owut never sees it.
+rm -f /etc/apk/repositories.d/luci-app-restic.list \
+	/etc/apk/repositories.d/luci-app-restic.list.apk-new
+
+# The signing key lives only in the private keys directory, not /etc/apk/keys, so it is not
+# trusted globally. Refresh the official key copies beside it: apk --keys-dir replaces the
+# system keys directories, so official repository signatures still need their keys in this
+# directory; refresh-keys deletes any retired key there except ours before copying.
+rm -f /etc/apk/keys/luci-app-restic.pem
+if [ -x /usr/bin/luci-app-restic-feed ]; then
+	/usr/bin/luci-app-restic-feed refresh-keys
+	# Keep the credentials, hook, boot link and feed file across a firmware upgrade even when a
+	# stock image removes the package and its /lib/upgrade/keep.d entry. Marked block, added
+	# once, never duplicated; an administrator's own lines are left alone.
+	/usr/bin/luci-app-restic-feed add
+fi
+
 # Before 1.3.1 the job records lived in /var/run/restic, in RAM. Carry any that exist into the
 # persistent state directory, so an upgrade does not reset every job to "never run". A record
 # already in the new directory is newer and is kept.
 sd=$(uci -q get restic.globals.state_dir 2>/dev/null || echo /etc/restic/state)
 [ -n "$sd" ] || sd=/etc/restic/state
 mkdir -p "$sd"
+chmod 700 "$sd" 2>/dev/null || true
 for f in /var/run/restic/*.json; do
-	[ -e "$f" ] && [ ! -e "$sd/${f##*/}" ] && cp -p "$f" "$sd/"
+	# cp -p keeps the old mode, and before 1.3.1's umask those records were 0644; tighten each
+	# copy (and the directory above) to what restic-job now creates.
+	[ -e "$f" ] && [ ! -e "$sd/${f##*/}" ] && cp -p "$f" "$sd/" && chmod 600 "$sd/${f##*/}"
 done
 
 exit 0

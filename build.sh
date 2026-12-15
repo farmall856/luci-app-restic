@@ -124,10 +124,55 @@ make package/luci-app-restic/compile -j"$(nproc)" V=s 2>&1 | tail -40
 # ---- collect --------------------------------------------------------------------------------
 mkdir -p "$SRC/dist"
 found=0
-for f in $(find bin -name 'luci-app-restic*' \( -name '*.apk' -o -name '*.ipk' \) 2>/dev/null); do
+built=()
+while IFS= read -r -d '' f; do
 	cp "$f" "$SRC/dist/"
+	built+=("$SRC/dist/$(basename "$f")")
 	echo "==> $SRC/dist/$(basename "$f")"
 	found=1
-done
+done < <(find bin -name 'luci-app-restic*' \( -name '*.apk' -o -name '*.ipk' \) -print0 2>/dev/null)
 [ "$found" = 1 ] || { echo "BUILD PRODUCED NO PACKAGE -- read the log above" >&2; exit 1; }
-sha256sum "$SRC"/dist/* 
+
+# ---- sign -----------------------------------------------------------------------------------
+#
+# The SDK's mkpkg writes an unsigned package. From 1.4.0 on the apk is signed with the project's
+# stable key, so apk on a router that trusts the public key installs it without
+# --allow-untrusted (and the feed index is signed with the same key, see scripts/build-feed.sh).
+# The private key lives outside the repository in ~/.config/luci-app-restic-signing/; override
+# with SIGNING_KEY / SIGNING_PUBKEY. Never commit it or echo its contents.
+KEY_PEM=${SIGNING_KEY:-$HOME/.config/luci-app-restic-signing/luci-app-restic-key.pem}
+PUB_PEM=${SIGNING_PUBKEY:-$HOME/.config/luci-app-restic-signing/luci-app-restic.pem}
+APK_TOOL="$PWD/staging_dir/host/bin/apk"
+if [ -f "$APK_TOOL" ]; then
+	if [ ! -f "$KEY_PEM" ] || [ ! -f "$PUB_PEM" ]; then
+		echo "Signing key missing: $KEY_PEM or $PUB_PEM (set SIGNING_KEY / SIGNING_PUBKEY)" >&2
+		exit 1
+	fi
+	case "$(stat -c %a "$KEY_PEM")" in
+		600|400) ;;
+		*) echo "Signing key $KEY_PEM must be mode 600 or 400 (it is $(stat -c %a "$KEY_PEM"))" >&2; exit 1 ;;
+	esac
+	for f in "${built[@]}"; do
+		case "$f" in
+			*.apk)
+				echo "==> signing $(basename "$f")"
+				"$APK_TOOL" --allow-untrusted adbsign --sign-key "$KEY_PEM" "$f"
+				verify_root=$(mktemp -d)
+				mkdir -p "$verify_root/etc/apk/keys"
+				cp "$PUB_PEM" "$verify_root/etc/apk/keys/luci-app-restic.pem"
+				if ! "$APK_TOOL" --root "$verify_root" verify "$f"; then
+					rm -rf "$verify_root"
+					echo "SIGNATURE VERIFY FAILED for $(basename "$f")" >&2
+					exit 1
+				fi
+				rm -rf "$verify_root"
+				;;
+			*.ipk)
+				echo "==> note: $(basename "$f") is an opkg package and is not signed here"
+				;;
+		esac
+	done
+fi
+for f in "${built[@]}"; do
+	sha256sum "$f"
+done
